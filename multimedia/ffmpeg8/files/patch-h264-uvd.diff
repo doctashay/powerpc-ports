@@ -1,0 +1,2088 @@
+--- a/configure
++++ b/configure
+@@ -370,6 +370,7 @@
+   --disable-v4l2-m2m       disable V4L2 mem2mem code [autodetect]
+   --disable-vaapi          disable Video Acceleration API (mainly Unix/Intel) code [autodetect]
+   --disable-vdpau          disable Nvidia Video Decode and Presentation API for Unix code [autodetect]
++  --enable-rdn-uvd         enable H.264 decode via the rdnv IOKit user client [no]
+   --disable-videotoolbox   disable VideoToolbox code [autodetect]
+   --disable-vulkan         disable Vulkan code [autodetect]
+   --enable-vulkan-static   statically link to libvulkan [no]
+@@ -2157,6 +2158,7 @@
+
+ HWACCEL_LIBRARY_LIST="
+     $HWACCEL_LIBRARY_NONFREE_LIST
++    rdn_uvd
+     libmfx
+     libvpl
+     mmal
+@@ -3159,6 +3161,8 @@
+ h263p_encoder_select="h263_encoder"
+ h264_decoder_select="cabac golomb h264chroma h264dsp h264parse h264pred h264qpel h264_sei videodsp"
+ h264_decoder_suggest="error_resilience"
++h264_uvd_decoder_deps="h264_decoder rdn_uvd"
++h264_uvd_decoder_extralibs="-framework IOKit -framework CoreFoundation -lstdc++"
+ hap_decoder_select="snappy texturedsp"
+ hap_encoder_deps="libsnappy"
+ hap_encoder_select="texturedspenc"
+@@ -7027,6 +7031,12 @@
+ enabled videotoolbox && check_apple_framework VideoToolbox
+
+ check_apple_framework CoreFoundation
++if enabled rdn_uvd; then
++    test "$target_os" = darwin || die "rdn-uvd requires Darwin"
++    enabled cxx17 || die "rdn-uvd requires a C++17 compiler"
++    check_func_headers "IOKit/IOKitLib.h" IOConnectCallStructMethod -framework IOKit ||
++        die "rdn-uvd requires IOKit with IOConnectCallStructMethod"
++fi
+ check_apple_framework CoreMedia
+ check_apple_framework CoreVideo
+ check_apple_framework CoreAudio
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -152,6 +152,7 @@
+ extern const FFCodec ff_h263p_decoder;
+ extern const FFCodec ff_h263_v4l2m2m_decoder;
+ extern const FFCodec ff_h264_decoder;
++extern const FFCodec ff_h264_uvd_decoder;
+ extern const FFCodec ff_h264_v4l2m2m_decoder;
+ extern const FFCodec ff_h264_mediacodec_decoder;
+ extern const FFCodec ff_h264_mediacodec_encoder;
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -425,6 +425,9 @@
+                                           h263.o ituh263enc.o h263data.o
+ OBJS-$(CONFIG_H263_V4L2M2M_DECODER)    += v4l2_m2m_dec.o
+ OBJS-$(CONFIG_H263_V4L2M2M_ENCODER)    += v4l2_m2m_enc.o
++OBJS-$(CONFIG_H264_UVD_DECODER)        += uvd/bridge.o uvd/rdn_uvd_h264.o \
++                                         uvd/radeon_uvd_iokit_backend.o \
++                                         uvd/radeon_uvd_session.o
+ OBJS-$(CONFIG_H264_DECODER)            += h264dec.o h264_cabac.o h264_cavlc.o \
+                                           h264_direct.o h264_loopfilter.o  \
+                                           h264_mb.o h264_picture.o \
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -1155,3 +1155,7 @@
+     .p.profiles            = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
+     .p.priv_class          = &h264_class,
+ };
++
++#if CONFIG_H264_UVD_DECODER
++#include "uvd/rdn_decoder.inc"
++#endif
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -38,6 +38,10 @@
+ #include "avcodec.h"
+ #include "h264.h"
+ #include "h264dec.h"
++#if CONFIG_H264_UVD_DECODER
++#include "codec_internal.h"
++extern const FFCodec ff_h264_uvd_decoder;
++#endif
+ #include "h264data.h"
+ #include "h264chroma.h"
+ #include "h264_ps.h"
+@@ -795,6 +799,19 @@
+                      CONFIG_H264_VULKAN_HWACCEL)
+     enum AVPixelFormat pix_fmts[HWACCEL_MAX + 2], *fmt = pix_fmts;
+
++#if CONFIG_H264_UVD_DECODER
++    if (h->avctx->codec == &ff_h264_uvd_decoder.p) {
++        const SPS *s = h->ps.sps;
++        if (s->bit_depth_luma != 8 || s->bit_depth_chroma != 8 ||
++            s->chroma_format_idc != 1 || !s->frame_mbs_only_flag ||
++            s->mb_width > 120 || s->mb_height > 68 || s->transform_bypass)
++            return AV_PIX_FMT_NONE;
++        if (!force_callback && h->avctx->hwaccel)
++            return AV_PIX_FMT_NV12;
++        return ff_get_format(h->avctx, (const enum AVPixelFormat[]){
++            AV_PIX_FMT_NV12, AV_PIX_FMT_NONE });
++    }
++#endif
+     switch (h->ps.sps->bit_depth_luma) {
+     case 9:
+         if (CHROMA444(h)) {
+--- /dev/null
++++ b/libavcodec/uvd/rdn_decoder.inc
+@@ -0,0 +1,164 @@
++#include "rdn_uvd_h264.h"
++
++void *uvd_open(void);
++void uvd_close(void *);
++int uvd_slice(void *, const uint8_t *, uint32_t, int);
++int uvd_frame(void *, const struct rdn_uvd_h264_config *,
++              const struct rdn_uvd_h264_picture *, int, uint8_t *, int, uint8_t *, int);
++
++typedef struct {
++    void *session;
++    struct rdn_uvd_h264_config config;
++    struct rdn_uvd_h264_picture picture;
++    unsigned frames;
++    int slices, idr, failed;
++} UVDContext;
++
++static int rdn_init(AVCodecContext *avctx)
++{
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    u->session = uvd_open();
++    return u->session ? 0 : AVERROR(ENOSYS);
++}
++
++static int rdn_uninit(AVCodecContext *avctx)
++{
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    av_log(avctx, AV_LOG_INFO, "UVD completed %u frames\n", u->frames);
++    uvd_close(u->session);
++    return 0;
++}
++
++static int rdn_start(AVCodecContext *avctx, const AVBufferRef *buf,
++                     const uint8_t *data, uint32_t len)
++{
++    H264Context *h = avctx->priv_data;
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    const SPS *s = h->ps.sps;
++    const PPS *p = h->ps.pps;
++    const H264SliceContext *sl = h->slice_ctx;
++    struct rdn_uvd_h264_picture *q = &u->picture;
++    if (!u->session && rdn_init(avctx) < 0) return AVERROR_EXTERNAL;
++    u->failed = 1;
++    u->slices = 0;
++    if (!s || !p || !h->cur_pic_ptr || FIELD_PICTURE(h) || h->long_ref_count ||
++        h->short_ref_count > 16 || h->short_ref_count > s->ref_frame_count ||
++        !s->frame_mbs_only_flag || s->transform_bypass || s->chroma_format_idc != 1 ||
++        s->bit_depth_luma != 8 || s->bit_depth_chroma != 8 ||
++        s->mb_width > 120 || s->mb_height > 68)
++        return AVERROR(ENOSYS);
++    for (int i = 0; i < h->nb_mmco; i++)
++        if (h->mmco[i].opcode != MMCO_SHORT2UNUSED)
++            return AVERROR(ENOSYS);
++    u->config = (struct rdn_uvd_h264_config) {
++        .version = RDN_UVD_H264_VERSION, .profile_idc = s->profile_idc,
++        .level_idc = ((s->profile_idc == 66 || s->profile_idc == 77) &&
++                      s->level_idc == 11 && (s->constraint_set_flags & 8)) ? 9 : s->level_idc,
++        .coded_width = s->mb_width * 16, .coded_height = s->mb_height * 16,
++        .max_num_ref_frames = s->ref_frame_count, .chroma_format_idc = 1,
++        .frame_mbs_only_flag = 1
++    };
++    memset(q, 0, sizeof(*q));
++    q->version = RDN_UVD_H264_VERSION;
++    q->sps_info_flags = s->direct_8x8_inference_flag | 4 |
++                        (s->delta_pic_order_always_zero_flag << 3);
++    q->pps_info_flags = p->transform_8x8_mode | (p->redundant_pic_cnt_present << 1) |
++                        (p->constrained_intra_pred << 2) | (p->deblocking_filter_parameters_present << 3) |
++                        (p->weighted_bipred_idc << 4) | (p->weighted_pred << 6) |
++                        (p->pic_order_present << 7) | (p->cabac << 8);
++    q->log2_max_frame_num_minus4 = s->log2_max_frame_num - 4;
++    q->pic_order_cnt_type = s->poc_type;
++    q->log2_max_pic_order_cnt_lsb_minus4 = s->poc_type ? 0 : s->log2_max_poc_lsb - 4;
++    q->pic_init_qp_minus26 = p->init_qp - 26;
++    q->pic_init_qs_minus26 = p->init_qs - 26;
++    q->chroma_qp_index_offset = p->chroma_qp_index_offset[0];
++    q->second_chroma_qp_index_offset = p->chroma_qp_index_offset[1];
++    q->num_ref_idx_l0_active_minus1 = sl->ref_count[0] ? sl->ref_count[0] - 1 : 0;
++    q->num_ref_idx_l1_active_minus1 = sl->ref_count[1] ? sl->ref_count[1] - 1 : 0;
++    q->frame_num = h->poc.frame_num;
++    q->field_order_cnt[0] = h->cur_pic_ptr->field_poc[0];
++    q->field_order_cnt[1] = h->cur_pic_ptr->field_poc[1];
++    q->reference_count = h->short_ref_count;
++    for (int i = 0; i < h->short_ref_count; i++) {
++        const H264Picture *r = h->short_ref[i];
++        if (!r || r->long_ref || (r->reference & PICT_FRAME) != PICT_FRAME)
++            return AVERROR(ENOSYS);
++        q->frame_num_list[i] = r->frame_num;
++        q->field_order_cnt_list[i][0] = r->field_poc[0];
++        q->field_order_cnt_list[i][1] = r->field_poc[1];
++    }
++    memcpy(q->scaling_list_4x4, p->scaling_matrix4, sizeof(q->scaling_list_4x4));
++    memcpy(q->scaling_list_8x8[0], p->scaling_matrix8[0], 64);
++    memcpy(q->scaling_list_8x8[1], p->scaling_matrix8[3], 64);
++    u->failed = 0;
++    return 0;
++}
++
++static int rdn_slice(AVCodecContext *avctx, const uint8_t *data, uint32_t len)
++{
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    if (!len || !uvd_slice(u->session, data, len, !u->slices)) {
++        u->failed = 1;
++        return AVERROR_INVALIDDATA;
++    }
++    if (!u->slices++) u->idr = (data[0] & 31) == H264_NAL_IDR_SLICE;
++    return 0;
++}
++
++static int rdn_end(AVCodecContext *avctx)
++{
++    H264Context *h = avctx->priv_data;
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    AVFrame *f = h->cur_pic_ptr->f;
++    if (u->failed || !u->slices || f->format != AV_PIX_FMT_NV12 ||
++        avctx->coded_height < u->config.coded_height || avctx->coded_width < u->config.coded_width)
++        return AVERROR_INVALIDDATA;
++    int ret = uvd_frame(u->session, &u->config, &u->picture, u->idr,
++                        f->data[0], f->linesize[0], f->data[1], f->linesize[1]);
++    if (ret) {
++        av_log(avctx, AV_LOG_ERROR, "UVD submission failed (%d), frame %u, refs %u\n",
++               ret, u->picture.frame_num, u->picture.reference_count);
++        return AVERROR_EXTERNAL;
++    }
++    if (++u->frames == 1 || u->frames % 120 == 0)
++        av_log(avctx, AV_LOG_INFO, "UVD decoded %u frames (%ux%u NV12)\n",
++               u->frames, u->config.coded_width, u->config.coded_height);
++    return 0;
++}
++
++static void rdn_flush(AVCodecContext *avctx)
++{
++    UVDContext *u = avctx->internal->hwaccel_priv_data;
++    if (u) {
++        uvd_close(u->session);
++        u->session = NULL;
++        u->slices = 0;
++    }
++    h264_decode_flush(avctx);
++}
++
++static const FFHWAccel rdn_accel = {
++    .p.name = "h264_uvd", .p.type = AVMEDIA_TYPE_VIDEO, .p.id = AV_CODEC_ID_H264,
++    .p.pix_fmt = AV_PIX_FMT_NV12, .priv_data_size = sizeof(UVDContext),
++    .init = rdn_init, .uninit = rdn_uninit, .start_frame = rdn_start,
++    .decode_slice = rdn_slice, .end_frame = rdn_end
++};
++
++const FFCodec ff_h264_uvd_decoder = {
++    .p.name = "h264_uvd", .p.wrapper_name = "uvd",
++    CODEC_LONG_NAME("H.264 via UVD"),
++    .p.type = AVMEDIA_TYPE_VIDEO, .p.id = AV_CODEC_ID_H264,
++    .priv_data_size = sizeof(H264Context),
++    .init = h264_decode_init, .close = h264_decode_end,
++    FF_CODEC_DECODE_CB(h264_decode_frame),
++    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE,
++    .hw_configs = (const AVCodecHWConfigInternal *const []) {
++        &(const AVCodecHWConfigInternal) {
++            .public = { .pix_fmt = AV_PIX_FMT_NV12, .methods = AV_CODEC_HW_CONFIG_METHOD_INTERNAL },
++            .hwaccel = &rdn_accel
++        }, NULL
++    },
++    .caps_internal = FF_CODEC_CAP_EXPORTS_CROPPING | FF_CODEC_CAP_INIT_CLEANUP,
++    .flush = rdn_flush, .p.profiles = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
++    .p.priv_class = &h264_class
++};
+--- /dev/null
++++ b/libavcodec/uvd/bridge.cpp
+@@ -0,0 +1,44 @@
++#include "radeon_uvd_iokit_backend.h"
++#include "radeon_uvd_session.h"
++#include <cstring>
++
++using namespace aurora_uvd;
++struct Decoder {
++    std::unique_ptr<Session> session;
++    rdn_uvd_h264_config config{};
++    std::vector<uint8_t> slices, pixels;
++};
++
++extern "C" void *uvd_open(void) try {
++    return new Decoder;
++} catch (...) { return nullptr; }
++
++extern "C" void uvd_close(void *ptr) { delete static_cast<Decoder *>(ptr); }
++
++extern "C" int uvd_slice(void *ptr, const uint8_t *data, uint32_t bytes, int first) try {
++    auto& d = *static_cast<Decoder *>(ptr);
++    if (first) d.slices.clear();
++    return AppendSlice(data, bytes, RDN_VIDEO_MAX_UPLOAD_BYTES, &d.slices);
++} catch (...) { return 0; }
++
++extern "C" int uvd_frame(void *ptr, const rdn_uvd_h264_config *cfg,
++                         const rdn_uvd_h264_picture *pic, int idr,
++                         uint8_t *y, int ys, uint8_t *uv, int uvs) try {
++    auto& d = *static_cast<Decoder *>(ptr);
++    const unsigned w = cfg->coded_width, h = cfg->coded_height;
++    if (!y || !uv || ys < int(w) || uvs < int(w) || !w || !h ||
++        w > RDN_UVD_H264_MAX_WIDTH || h > RDN_UVD_H264_MAX_HEIGHT) return -1;
++    if (!d.session || std::memcmp(&d.config, cfg, sizeof(*cfg))) {
++        if (!idr || pic->reference_count) return -1;
++        if (d.session && d.session->Reset() != BackendStatus::kOk) return -1;
++        d.session = std::make_unique<Session>(CreateIOKitBackend(0, cfg, d.slices.size()));
++        d.config = *cfg;
++    }
++    d.pixels.resize(w*h*3/2);
++    auto status = d.session->DecodeInto(Metadata{*cfg,*pic}, idr, d.slices,
++                                       d.pixels.data(), d.pixels.size());
++    if (status != BackendStatus::kOk) return int(status);
++    for (unsigned i = 0; i < h; i++) memcpy(y + i*ys, d.pixels.data() + i*w, w);
++    for (unsigned i = 0; i < h/2; i++) memcpy(uv + i*uvs, d.pixels.data() + (i+h)*w, w);
++    return 0;
++} catch (...) { return -1; }
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_backend.h
+@@ -0,0 +1,59 @@
++#ifndef AURORA_UVD_BACKEND_H_
++#define AURORA_UVD_BACKEND_H_
++#include <stdint.h>
++#include <stddef.h>
++#include <vector>
++#include "uvd_metadata_adapter.h"
++
++namespace aurora_uvd {
++enum class BackendStatus { kOk, kUnsupported, kFailure, kTimeout };
++struct Capabilities {
++  bool ready = false;
++  uint32_t profile_mask = 0;  // Baseline=1, Main=2, High=4; not a wire format.
++  uint32_t max_width = 0, max_height = 0, max_bitstream_bytes = 0;
++  bool gpu_output = false;
++  uint32_t level_mask = 0, max_refs = 0;
++  char provider[128] = {};
++};
++struct LinearNV12 {
++  uint32_t width = 0, height = 0, y_stride = 0, uv_stride = 0;
++  size_t y_offset = 0, uv_offset = 0;
++  std::vector<uint8_t> bytes;
++};
++
++struct GpuOutput {
++  uint32_t video_connection = 0;
++  uint32_t source_token[8] = {};
++  uint32_t width = 0, height = 0;
++};
++
++// All calls and destruction run on the decoder worker. No GPU pointers escape.
++class Backend {
++ public:
++  virtual ~Backend() = default;
++  virtual BackendStatus Query(Capabilities* actual) = 0;
++  virtual BackendStatus Create(const rdn_uvd_h264_config& config) = 0;
++  virtual BackendStatus Decode(const Metadata& metadata,
++                               const std::vector<uint8_t>& annex_b,
++                               LinearNV12* completed_copy) = 0;
++  // Destination is caller-owned compact NV12; it is never retained.
++  virtual BackendStatus DecodeInto(const Metadata& metadata,
++                                   const std::vector<uint8_t>& annex_b,
++                                   uint8_t* destination, size_t capacity);
++  // Failure must retain/quarantine uncertain GPU storage, including on destruction.
++  virtual BackendStatus CreateGpu(const rdn_uvd_h264_config&) {
++    return BackendStatus::kUnsupported;
++  }
++  // Additive output-lease API. Unsupported until the kernel bridge is ready.
++  virtual BackendStatus DecodeGpu(const Metadata&, const std::vector<uint8_t>&,
++                                  GpuOutput*) {
++    return BackendStatus::kUnsupported;
++  }
++  // false requires quarantine; it must never recycle the source target.
++  virtual BackendStatus RetireGpu(const GpuOutput&, bool completed) {
++    return BackendStatus::kUnsupported;
++  }
++  virtual BackendStatus Destroy() = 0;
++};
++}  // namespace aurora_uvd
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_iokit_backend.cpp
+@@ -0,0 +1,503 @@
++#include "radeon_uvd_iokit_backend.h"
++#include "radeon_uvd_wire_validation.h"
++#include <IOKit/IOKitLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include "radeon_uvd_session.h"
++#include <CoreFoundation/CFNumber.h>
++#include <mach/mach.h>
++#include <string.h>
++#include <utility>
++#include <unistd.h>
++
++namespace aurora_uvd {
++BackendStatus ParseIOKitCapabilities(const rdn_video_query& response,
++                                     size_t bytes, bool validation,
++                                     Capabilities* actual) {
++  if (!actual) return BackendStatus::kFailure;
++  *actual = {};
++  if (!ValidHeader(response, bytes) || (response.flags & ~31u))
++    return BackendStatus::kFailure;
++  const uint32_t allowed = validation ? RDN_VIDEO_CAP_VALIDATION :
++                                        RDN_VIDEO_CAP_PRODUCTION;
++  if (!(response.flags & RDN_VIDEO_CAP_READY) || !(response.flags & allowed))
++    return BackendStatus::kUnsupported;
++  if (!response.max_width || response.max_width > 1920 ||
++      !response.max_height || response.max_height > 1088 ||
++      !response.profile_mask || (response.profile_mask & ~7u) ||
++      !response.max_refs || response.max_refs > RDN_UVD_H264_MAX_REFS ||
++      !(response.level_mask & 0x7fffu) ||
++      !response.max_upload_bytes ||
++      response.max_upload_bytes > RDN_VIDEO_MAX_UPLOAD_BYTES ||
++      !response.max_sessions || response.max_inflight != 1 ||
++      response.output_slots != RDN_VIDEO_OUTPUT_SLOTS)
++    return BackendStatus::kFailure;
++  // Busy affects session creation, not the cached hardware capabilities.
++  actual->ready = true;
++  actual->gpu_output = (response.flags & RDN_VIDEO_CAP_GPU_OUTPUT) != 0;
++  actual->profile_mask = response.profile_mask;
++  actual->level_mask = response.level_mask;
++  actual->max_refs = response.max_refs;
++  actual->max_width = response.max_width;
++  actual->max_height = response.max_height;
++  actual->max_bitstream_bytes = response.max_upload_bytes;
++  return BackendStatus::kOk;
++}
++namespace {
++static_assert(sizeof(rdn_video_query) == 128);
++static_assert(sizeof(rdn_video_create) == 96);
++static_assert(sizeof(rdn_video_session) == 128);
++static_assert(sizeof(rdn_video_decode) == 548);
++static_assert(sizeof(rdn_video_output) == 128);
++static_assert(sizeof(rdn_video_release) == 32);
++static_assert(sizeof(rdn_video_destroy) == 32);
++static_assert(sizeof(rdn_video_gpu_output) == 64);
++static_assert(sizeof(rdn_video_gpu_acquire) == 64);
++static_assert(sizeof(rdn_video_gpu_source) == 96);
++static_assert(sizeof(rdn_video_gpu_retire) == 64);
++
++bool ValidGpuSession(const rdn_video_session& v, size_t bytes,
++                     const rdn_uvd_h264_config& c) {
++  return ValidHeader(v, bytes) && (v.session.high || v.session.low) &&
++      v.coded_width == c.coded_width && v.coded_height == c.coded_height &&
++      v.upload_bytes && v.upload_bytes <= RDN_VIDEO_MAX_UPLOAD_BYTES &&
++      v.upload_memory_type == RDN_VIDEO_MEMORY_UPLOAD && !v.output_slots &&
++      !v.output0_memory_type && !v.output1_memory_type &&
++      ValidPlanes(v.coded_width, v.coded_height, v.format, v.y_stride,
++                  v.uv_stride, v.y_offset, v.uv_offset, v.output_bytes);
++}
++
++BackendStatus Status(kern_return_t result) {
++  if (result == KERN_SUCCESS) return BackendStatus::kOk;
++  if (result == kIOReturnTimeout) return BackendStatus::kTimeout;
++  if (result == kIOReturnUnsupported || result == kIOReturnNotReady ||
++      result == kIOReturnExclusiveAccess || result == kIOReturnBusy ||
++      result == kIOReturnNotPrivileged)
++    return BackendStatus::kUnsupported;
++  return BackendStatus::kFailure;
++}
++
++BackendStatus QueryDevice(io_connect_t connection, bool validation,
++                          Capabilities* actual, bool* busy) {
++  rdn_video_query response = {};
++  size_t bytes = sizeof(response);
++  kern_return_t result;
++  // A decode holding the engine lock is not a loss of codec support.
++  for (unsigned attempt = 0;; ++attempt) {
++    response = {};
++    bytes = sizeof(response);
++    result = IOConnectCallStructMethod(connection, RDN_VIDEO_QUERY,
++        nullptr, 0, &response, &bytes);
++    if (result || !ValidHeader(response, bytes) ||
++        response.flags != RDN_VIDEO_CAP_BUSY || response.unavailable_reason != 4)
++      break;
++    if (attempt == 1000) return BackendStatus::kTimeout;
++    usleep(1000);
++  }
++  if (result) return Status(result);
++  *busy = (response.flags & RDN_VIDEO_CAP_BUSY) != 0;
++  return ParseIOKitCapabilities(response, bytes, validation, actual);
++}
++
++CFMutableDictionaryRef VideoMatching() {
++  auto match = IOServiceMatching("IOService");
++  if (!match) return nullptr;
++  const int32_t api = RDN_VIDEO_API_VERSION;
++  CFNumberRef version = CFNumberCreate(nullptr, kCFNumberSInt32Type, &api);
++  if (!version) { CFRelease(match); return nullptr; }
++  const void* key = CFSTR(RDN_VIDEO_API_PROPERTY);
++  const void* value = version;
++  auto properties = CFDictionaryCreate(nullptr, &key, &value, 1,
++      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++  CFRelease(version);
++  if (!properties) { CFRelease(match); return nullptr; }
++  CFDictionarySetValue(match, CFSTR(kIOPropertyMatchKey), properties);
++  CFRelease(properties);
++  return match;
++}
++
++bool AcceptProvider(CFTypeRef version, bool legacy) {
++  // Only unmarked RadeonNI releases need the class-based fallback.
++  if (!version) return legacy;
++  if (legacy || CFGetTypeID(version) != CFNumberGetTypeID()) return false;
++  int32_t api = 0;
++  return CFNumberGetValue(static_cast<CFNumberRef>(version), kCFNumberSInt32Type,
++                          &api) && api == RDN_VIDEO_API_VERSION;
++}
++
++bool SupportsStream(const Capabilities& caps, const rdn_uvd_h264_config& c,
++                    size_t upload_bytes) {
++  static constexpr uint8_t levels[] = {10,11,12,13,20,21,22,30,31,32,40,41,42,50,51};
++  if (!(caps.profile_mask & ProfileBit(c.profile_idc)) ||
++      c.coded_width > caps.max_width || c.coded_height > caps.max_height ||
++      c.max_num_ref_frames > caps.max_refs || upload_bytes > caps.max_bitstream_bytes)
++    return false;
++  for (size_t i = 0; i < sizeof(levels); ++i)
++    if (c.level_idc == levels[i]) return (caps.level_mask & (1u << i)) != 0;
++  return false;
++}
++
++class IOKitBackend final : public Backend {
++ public:
++  IOKitBackend(bool validation, uint32_t device_id, const rdn_uvd_h264_config* config,
++               size_t upload_bytes)
++      : validation_(validation), device_id_(device_id), upload_bytes_(upload_bytes) {
++    if (config) requested_ = *config;
++  }
++  ~IOKitBackend() override { Destroy(); }
++
++  BackendStatus Query(Capabilities* actual) override {
++    if (!actual) return BackendStatus::kFailure;
++    *actual = {};
++    if (have_capabilities_) { *actual = capabilities_; return BackendStatus::kOk; }
++    IOKitDevicePreference selected;
++    unsigned matching_devices = 0;
++    for (bool legacy : {false, true}) {
++      auto match = legacy ? IOServiceMatching("RadeonNIAccel") : VideoMatching();
++      io_iterator_t iterator = IO_OBJECT_NULL;
++      if (!match || IOServiceGetMatchingServices(kIOMasterPortDefault, match, &iterator))
++        continue;
++      io_service_t candidate;
++      while ((candidate = IOIteratorNext(iterator))) {
++        auto version = IORegistryEntryCreateCFProperty(candidate,
++            CFSTR(RDN_VIDEO_API_PROPERTY), kCFAllocatorDefault, 0);
++        const bool accepted = AcceptProvider(version, legacy);
++        if (version) CFRelease(version);
++        if (!accepted) { IOObjectRelease(candidate); continue; }
++        bool matches = !device_id_;
++        CFTypeRef property = IORegistryEntrySearchCFProperty(candidate,
++            kIOServicePlane, CFSTR("device-id"), kCFAllocatorDefault,
++            kIORegistryIterateRecursively | kIORegistryIterateParents);
++        if (device_id_ && property &&
++            CFGetTypeID(property) == CFDataGetTypeID() &&
++            CFDataGetLength(static_cast<CFDataRef>(property)) == 4) {
++          const UInt8* bytes = CFDataGetBytePtr(static_cast<CFDataRef>(property));
++          const uint32_t le = uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 |
++              uint32_t(bytes[2]) << 16 | uint32_t(bytes[3]) << 24;
++          const uint32_t be = uint32_t(bytes[3]) | uint32_t(bytes[2]) << 8 |
++              uint32_t(bytes[1]) << 16 | uint32_t(bytes[0]) << 24;
++          matches = le == device_id_ || be == device_id_;
++        }
++        if (property) CFRelease(property);
++        IOKitDevicePreference preference;
++        property = IORegistryEntryCreateCFProperty(candidate, CFSTR("HeadlessUVD"),
++            kCFAllocatorDefault, 0);
++        preference.headless = property && CFGetTypeID(property) == CFBooleanGetTypeID() &&
++            CFBooleanGetValue(static_cast<CFBooleanRef>(property));
++        if (property) CFRelease(property);
++        io_connect_t opened = IO_OBJECT_NULL;
++        Capabilities caps;
++        bool busy = false;
++        io_string_t path;
++        if (matches && CanSelectIOKitDevice(preference, device_id_) &&
++            IORegistryEntryGetPath(candidate, kIOServicePlane, path) == KERN_SUCCESS &&
++            IOServiceOpen(candidate, mach_task_self(), RDN_VIDEO_UC_TYPE,
++                &opened) == KERN_SUCCESS &&
++            QueryDevice(opened, validation_, &caps, &busy) == BackendStatus::kOk && !busy &&
++            (!requested_.version || SupportsStream(caps, requested_, upload_bytes_))) {
++          preference.registry_path = path;
++          ++matching_devices;
++          if (!connection_ || preference.registry_path < selected.registry_path) {
++            if (connection_) IOServiceClose(connection_);
++            connection_ = opened;
++            opened = IO_OBJECT_NULL;
++            selected = preference;
++            capabilities_ = caps;
++            io_name_t name = {};
++            if (IOObjectGetClass(candidate, name) == KERN_SUCCESS)
++              strlcpy(capabilities_.provider, name, sizeof(capabilities_.provider));
++          }
++        }
++        if (opened) IOServiceClose(opened);
++        IOObjectRelease(candidate);
++      }
++      IOObjectRelease(iterator);
++    }
++    if (!connection_ || (device_id_ && matching_devices != 1)) {
++      if (connection_) IOServiceClose(connection_);
++      connection_ = IO_OBJECT_NULL;
++      return BackendStatus::kUnsupported;
++    }
++    // GPU output handles belong to the decode card, not the display GPU.
++    if (selected.headless) capabilities_.gpu_output = false;
++    have_capabilities_ = true;
++    *actual = capabilities_;
++    return BackendStatus::kOk;
++  }
++
++  BackendStatus Create(const rdn_uvd_h264_config& config) override {
++    return CreateCommon(config, false);
++  }
++  BackendStatus CreateGpu(const rdn_uvd_h264_config& config) override {
++    return CreateCommon(config, true);
++  }
++  BackendStatus CreateCommon(const rdn_uvd_h264_config& config, bool gpu) {
++    if (created_) return BackendStatus::kFailure;
++    Capabilities caps;
++    BackendStatus status = Query(&caps);
++    if (status != BackendStatus::kOk) return status;
++    if (gpu && !caps.gpu_output) return BackendStatus::kUnsupported;
++    if (!SupportsStream(caps, config, 0)) return BackendStatus::kUnsupported;
++    rdn_video_create request = {};
++    request.version = RDN_VIDEO_API_VERSION;
++    request.bytes = sizeof(request);
++    request.config = config;
++    request.flags = (validation_ ? RDN_VIDEO_CREATE_VALIDATION : 0) |
++        (gpu ? RDN_VIDEO_CREATE_GPU_OUTPUT : 0);
++    size_t bytes = sizeof(session_);
++    kern_return_t result = IOConnectCallStructMethod(connection_, RDN_VIDEO_CREATE,
++        &request, sizeof(request), &session_, &bytes);
++    if (result) return Fail(Status(result));
++    created_ = true;
++    gpu_mode_ = gpu;
++    if (!(gpu ? ValidGpuSession(session_, bytes, config) :
++                ValidSession(session_, bytes, config))) return Fail(BackendStatus::kFailure);
++    config_ = config;
++    if (!Map(0, RDN_VIDEO_MEMORY_UPLOAD, session_.upload_bytes, false) ||
++        (!gpu && (!Map(1, RDN_VIDEO_MEMORY_OUTPUT0, session_.output_bytes, true) ||
++                  !Map(2, RDN_VIDEO_MEMORY_OUTPUT1, session_.output_bytes, true))))
++      return Fail(BackendStatus::kFailure);
++    next_request_ = next_output_ = 1;
++    return BackendStatus::kOk;
++  }
++
++  BackendStatus Decode(const Metadata& metadata,
++                       const std::vector<uint8_t>& annex_b,
++                       LinearNV12* completed_copy) override {
++    if (!completed_copy) return BackendStatus::kFailure;
++    return DecodeFrame(metadata, annex_b, completed_copy, nullptr, 0);
++  }
++  BackendStatus DecodeInto(const Metadata& metadata,
++                           const std::vector<uint8_t>& annex_b,
++                           uint8_t* destination, size_t capacity) override {
++    const auto& c = metadata.config;
++    const uintptr_t start = reinterpret_cast<uintptr_t>(destination);
++    if (!destination || !c.coded_width || !c.coded_height ||
++        (c.coded_width & 1) || (c.coded_height & 1) ||
++        c.coded_width > 1920 || c.coded_height > 1088 ||
++        capacity != uint64_t(c.coded_width) * c.coded_height * 3 / 2 ||
++        start > UINTPTR_MAX - capacity)
++      return BackendStatus::kFailure;
++    for (const auto& map : maps_)
++      if (map.address && start < map.address + map.bytes &&
++          map.address < start + capacity)
++        return BackendStatus::kFailure;
++    return DecodeFrame(metadata, annex_b, nullptr, destination, capacity);
++  }
++  BackendStatus DecodeFrame(const Metadata& metadata,
++                            const std::vector<uint8_t>& annex_b,
++                            LinearNV12* completed_copy, uint8_t* destination,
++                            size_t capacity) {
++    if (!created_ || gpu_mode_ || annex_b.empty() ||
++        annex_b.size() > session_.upload_bytes ||
++        next_request_ == UINT32_MAX || next_output_ == UINT32_MAX ||
++        memcmp(&metadata.config, &config_, sizeof(config_)))
++      return BackendStatus::kFailure;
++    rdn_video_decode request = {};
++    request.version = RDN_VIDEO_API_VERSION;
++    request.bytes = sizeof(request);
++    request.session = session_.session;
++    request.request_sequence = next_request_;
++    request.bitstream_bytes = static_cast<uint32_t>(annex_b.size());
++    request.picture = metadata.picture;
++    memcpy(reinterpret_cast<void*>(maps_[0].address), annex_b.data(), annex_b.size());
++    rdn_video_output response = {};
++    size_t bytes = sizeof(response);
++    kern_return_t result = IOConnectCallStructMethod(connection_, RDN_VIDEO_DECODE,
++        &request, sizeof(request), &response, &bytes);
++    if (result) return Fail(Status(result));
++    if (!ValidOutput(response, bytes, session_, next_request_, next_output_))
++      return Fail(BackendStatus::kFailure);
++    LinearNV12 copy;
++    const auto* source = reinterpret_cast<const uint8_t*>(maps_[1 + response.slot].address);
++    if (destination) {
++      const size_t y_bytes = size_t(response.coded_width) * response.coded_height;
++      if (response.y_offset == 0 && response.uv_offset == y_bytes &&
++          response.y_stride == response.coded_width &&
++          response.uv_stride == response.coded_width) {
++        memcpy(destination, source, capacity);
++      } else {
++        for (uint32_t y = 0; y < response.coded_height; ++y)
++          memcpy(destination + size_t(y) * response.coded_width,
++                 source + response.y_offset + size_t(y) * response.y_stride,
++                 response.coded_width);
++        for (uint32_t y = 0; y < response.coded_height / 2; ++y)
++          memcpy(destination + y_bytes + size_t(y) * response.coded_width,
++                 source + response.uv_offset + size_t(y) * response.uv_stride,
++                 response.coded_width);
++      }
++    } else {
++      copy.width = response.coded_width;
++      copy.height = response.coded_height;
++      copy.y_stride = response.y_stride;
++      copy.uv_stride = response.uv_stride;
++      copy.y_offset = response.y_offset;
++      copy.uv_offset = response.uv_offset;
++      copy.bytes.resize(response.output_bytes);
++      memcpy(copy.bytes.data(), source, copy.bytes.size());
++    }
++    rdn_video_release release = {};
++    release.version = RDN_VIDEO_API_VERSION;
++    release.bytes = sizeof(release);
++    release.session = response.session;
++    release.output_sequence = response.output_sequence;
++    release.slot = response.slot;
++    size_t no_output = 0;
++    result = IOConnectCallStructMethod(connection_, RDN_VIDEO_RELEASE,
++        &release, sizeof(release), nullptr, &no_output);
++    if (result || no_output) return Fail(result ? Status(result) : BackendStatus::kFailure);
++    ++next_request_;
++    ++next_output_;
++    if (completed_copy) *completed_copy = std::move(copy);
++    return BackendStatus::kOk;
++  }
++
++  BackendStatus DecodeGpu(const Metadata& metadata,
++                           const std::vector<uint8_t>& annex_b,
++                           GpuOutput* output) override {
++    if (!output || !created_ || !gpu_mode_ || gpu_pending_ || annex_b.empty() ||
++        annex_b.size() > session_.upload_bytes || next_request_ == UINT32_MAX ||
++        memcmp(&metadata.config, &config_, sizeof(config_)))
++      return BackendStatus::kFailure;
++    rdn_video_decode request = {};
++    request.version = RDN_VIDEO_API_VERSION;
++    request.bytes = sizeof(request);
++    request.session = session_.session;
++    request.request_sequence = next_request_;
++    request.bitstream_bytes = static_cast<uint32_t>(annex_b.size());
++    request.picture = metadata.picture;
++    memcpy(reinterpret_cast<void*>(maps_[0].address), annex_b.data(), annex_b.size());
++    rdn_video_gpu_output response = {};
++    size_t bytes = sizeof(response);
++    auto result = IOConnectCallStructMethod(connection_, RDN_VIDEO_DECODE_GPU,
++        &request, sizeof(request), &response, &bytes);
++    if (result) return Fail(Status(result));
++    if (!ValidHeader(response, bytes) || ZeroWords(response.source_token) ||
++        response.request_sequence != next_request_ ||
++        response.coded_width != config_.coded_width ||
++        response.coded_height != config_.coded_height ||
++        response.layout != RDN_VIDEO_LAYOUT_FIELD_NV12)
++      return Fail(BackendStatus::kFailure);
++    gpu_source_ = {};
++    gpu_source_.video_connection = connection_;
++    memcpy(gpu_source_.source_token, response.source_token, sizeof(response.source_token));
++    gpu_source_.width = response.coded_width;
++    gpu_source_.height = response.coded_height;
++    gpu_pending_ = true;
++    ++next_request_;
++    *output = gpu_source_;
++    return BackendStatus::kOk;
++  }
++  BackendStatus RetireGpu(const GpuOutput& source, bool completed) override {
++    if (!gpu_pending_ || memcmp(&source, &gpu_source_, sizeof(source)))
++      return BackendStatus::kFailure;
++    rdn_video_gpu_retire request = {};
++    request.version = RDN_VIDEO_API_VERSION;
++    request.bytes = sizeof(request);
++    memcpy(request.source_token, source.source_token, sizeof(request.source_token));
++    request.role = RDN_VIDEO_GPU_PRODUCER;
++    request.outcome = completed ? RDN_VIDEO_GPU_RETIRED : RDN_VIDEO_GPU_PENDING;
++    size_t bytes = 0;
++    auto result = IOConnectCallStructMethod(connection_, RDN_VIDEO_RETIRE_GPU,
++        &request, sizeof(request), nullptr, &bytes);
++    gpu_pending_ = false;
++    gpu_source_ = {};
++    if (result || bytes) return Fail(result ? Status(result) : BackendStatus::kFailure);
++    return completed ? BackendStatus::kOk : BackendStatus::kFailure;
++  }
++
++  BackendStatus Destroy() override {
++    kern_return_t result = KERN_SUCCESS;
++    if (gpu_pending_) {
++      // Closing a connection with an unresolved import also quarantines in-kernel.
++      rdn_video_gpu_retire request = {};
++      request.version = RDN_VIDEO_API_VERSION;
++      request.bytes = sizeof(request);
++      memcpy(request.source_token, gpu_source_.source_token, sizeof(request.source_token));
++      request.role = RDN_VIDEO_GPU_PRODUCER;
++      request.outcome = RDN_VIDEO_GPU_PENDING;
++      size_t bytes = 0;
++      result = IOConnectCallStructMethod(connection_, RDN_VIDEO_RETIRE_GPU,
++          &request, sizeof(request), nullptr, &bytes);
++      if (!result && bytes) result = kIOReturnError;
++      gpu_pending_ = false;
++    }
++    // Leopard resolves memory type through the live user-client session.
++    for (auto& map : maps_) {
++      if (connection_ && map.address) {
++        const kern_return_t unmapped = IOConnectUnmapMemory(
++            connection_, map.type, mach_task_self(), map.address);
++        if (!result) result = unmapped;
++      }
++      map = {};
++    }
++    if (connection_ && created_ && (session_.session.high || session_.session.low)) {
++      rdn_video_destroy request = {};
++      request.version = RDN_VIDEO_API_VERSION;
++      request.bytes = sizeof(request);
++      request.session = session_.session;
++      size_t no_output = 0;
++      const kern_return_t destroyed = IOConnectCallStructMethod(
++          connection_, RDN_VIDEO_DESTROY, &request, sizeof(request), nullptr,
++          &no_output);
++      if (!result) result = destroyed ? destroyed :
++          no_output ? kIOReturnError : KERN_SUCCESS;
++    }
++    created_ = false;
++    gpu_mode_ = false;
++    gpu_source_ = {};
++    if (connection_) {
++      kern_return_t closed = IOServiceClose(connection_);
++      if (!result) result = closed;
++      connection_ = IO_OBJECT_NULL;
++      have_capabilities_ = false;
++    }
++    session_ = {};
++    config_ = {};
++    return Status(result);
++  }
++
++ private:
++  Capabilities capabilities_ = {};
++  bool have_capabilities_ = false;
++  struct Mapping {
++#if defined(__LP64__) && __LP64__
++    mach_vm_address_t address = 0;
++    mach_vm_size_t bytes = 0;
++#else
++    vm_address_t address = 0;
++    vm_size_t bytes = 0;
++#endif
++    uint32_t type = 0;
++  };
++  bool Map(size_t slot, uint32_t type, uint32_t bytes, bool read_only) {
++    auto& map = maps_[slot];
++    map.type = type;
++    kern_return_t result = IOConnectMapMemory(connection_, type, mach_task_self(),
++        &map.address, &map.bytes, kIOMapAnywhere | (read_only ? kIOMapReadOnly : 0));
++    const uint64_t rounded = (uint64_t(bytes) + 4095) & ~uint64_t(4095);
++    return !result && map.address && !(map.address & 4095) &&
++        map.bytes >= bytes && map.bytes <= rounded &&
++        map.address <= UINTPTR_MAX && map.bytes <= UINTPTR_MAX - map.address;
++  }
++  BackendStatus Fail(BackendStatus status) { Destroy(); return status; }
++  const bool validation_;
++  const uint32_t device_id_;
++  const size_t upload_bytes_;
++  rdn_uvd_h264_config requested_ = {};
++  io_connect_t connection_ = IO_OBJECT_NULL;
++  bool created_ = false;
++  bool gpu_mode_ = false;
++  bool gpu_pending_ = false;
++  GpuOutput gpu_source_;
++  Mapping maps_[3];
++  rdn_video_session session_ = {};
++  rdn_uvd_h264_config config_ = {};
++  uint32_t next_request_ = 1, next_output_ = 1;
++};
++}
++std::unique_ptr<Backend> CreateIOKitBackend(uint32_t device_id,
++    const rdn_uvd_h264_config* config, size_t upload_bytes) {
++  return std::make_unique<IOKitBackend>(false, device_id, config, upload_bytes);
++}
++}
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_iokit_backend.h
+@@ -0,0 +1,23 @@
++#ifndef AURORA_UVD_IOKIT_BACKEND_H_
++#define AURORA_UVD_IOKIT_BACKEND_H_
++#include <memory>
++#include <string>
++#include "radeon_uvd_backend.h"
++#include "rdn_video.h"
++namespace aurora_uvd {
++BackendStatus ParseIOKitCapabilities(const rdn_video_query& response,
++                                     size_t bytes, bool validation,
++                                     Capabilities* actual);
++struct IOKitDevicePreference {
++  bool headless = false;
++  std::string registry_path;
++};
++inline bool CanSelectIOKitDevice(const IOKitDevicePreference& device,
++                                 uint32_t requested_device_id) {
++  return !device.headless || requested_device_id != 0;
++}
++std::unique_ptr<Backend> CreateDiagnosticBackend(bool allow_unvalidated);
++std::unique_ptr<Backend> CreateIOKitBackend(uint32_t device_id = 0,
++    const rdn_uvd_h264_config* config = nullptr, size_t upload_bytes = 0);
++}
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_session.cpp
+@@ -0,0 +1,210 @@
++#include "radeon_uvd_session.h"
++#include <algorithm>
++#include <string.h>
++#include <utility>
++
++namespace aurora_uvd {
++uint32_t ProfileBit(uint32_t profile) {
++  return profile == 66 ? 1u : profile == 77 ? 2u : profile == 100 ? 4u : 0u;
++}
++bool AppendSlice(const uint8_t* data, size_t bytes, size_t limit,
++                 std::vector<uint8_t>* output) {
++  if (!output || !data || !bytes || (data[0] & 0x80) ||
++      ((data[0] & 31) != 1 && (data[0] & 31) != 5) ||
++      limit > RDN_UVD_H264_MAX_BITSTREAM_BYTES || output->size() > limit ||
++      limit - output->size() < 4 || bytes > limit - output->size() - 4)
++    return false;
++  const uint8_t prefix[] = {0, 0, 0, 1};
++  output->insert(output->end(), prefix, prefix + 4);
++  output->insert(output->end(), data, data + bytes);
++  return true;
++}
++bool ValidateNV12(const LinearNV12& s, uint32_t width, uint32_t height,
++                  size_t* packed_bytes) {
++  if (!packed_bytes || !width || !height || (width & 1) || (height & 1) ||
++      width > RDN_UVD_H264_MAX_WIDTH || height > RDN_UVD_H264_MAX_HEIGHT ||
++      s.width != width || s.height != height ||
++      s.y_stride < width || s.uv_stride < width ||
++      s.bytes.size() > 64u * 1024u * 1024u ||
++      s.y_offset > s.bytes.size() || s.uv_offset > s.bytes.size())
++    return false;
++  const uint64_t y_end = uint64_t(s.y_offset) + uint64_t(s.y_stride) * (height - 1) + width;
++  const uint64_t uv_end = uint64_t(s.uv_offset) + uint64_t(s.uv_stride) * (height / 2 - 1) + width;
++  if (y_end > s.bytes.size() || uv_end > s.bytes.size() ||
++      !(y_end <= s.uv_offset || uv_end <= s.y_offset))
++    return false;
++  *packed_bytes = size_t(width) * height * 3 / 2;
++  return true;
++}
++bool CopyNV12(const LinearNV12& s, uint32_t width, uint32_t height,
++              uint8_t* output, size_t capacity) {
++  size_t packed;
++  if (!output || !ValidateNV12(s, width, height, &packed) || capacity < packed)
++    return false;
++  for (uint32_t row = 0; row < height; ++row)
++    memcpy(output + size_t(row) * width,
++           s.bytes.data() + s.y_offset + size_t(row) * s.y_stride, width);
++  output += size_t(width) * height;
++  for (uint32_t row = 0; row < height / 2; ++row)
++    memcpy(output + size_t(row) * width,
++           s.bytes.data() + s.uv_offset + size_t(row) * s.uv_stride, width);
++  return true;
++}
++namespace {
++bool ValidDestination(const Metadata& metadata, uint8_t* destination, size_t capacity) {
++  const auto& c = metadata.config;
++  return destination && c.coded_width && c.coded_height &&
++      !(c.coded_width & 1) && !(c.coded_height & 1) &&
++      c.coded_width <= 1920 && c.coded_height <= 1088 &&
++      capacity == uint64_t(c.coded_width) * c.coded_height * 3 / 2 &&
++      reinterpret_cast<uintptr_t>(destination) <= UINTPTR_MAX - capacity;
++}
++}
++BackendStatus Backend::DecodeInto(const Metadata& metadata,
++                                  const std::vector<uint8_t>& bytes,
++                                  uint8_t* destination, size_t capacity) {
++  if (!ValidDestination(metadata, destination, capacity)) return BackendStatus::kFailure;
++  LinearNV12 pixels;
++  const auto status = Decode(metadata, bytes, &pixels);
++  if (status != BackendStatus::kOk) return status;
++  return CopyNV12(pixels, metadata.config.coded_width, metadata.config.coded_height,
++                  destination, capacity) ? BackendStatus::kOk : BackendStatus::kFailure;
++}
++Session::Session(std::unique_ptr<Backend> backend) : backend_(std::move(backend)) {}
++Session::~Session() {
++  if (gpu_pending_) RetireGpu(gpu_output_, false);
++  Reset();
++}
++BackendStatus Session::Query(Capabilities* actual) {
++  if (!backend_ || faulted_ || !actual) return BackendStatus::kFailure;
++  Capabilities candidate;
++  BackendStatus status = backend_->Query(&candidate);
++  if (status != BackendStatus::kOk) return status;
++  if (!candidate.ready || !(candidate.profile_mask & 7) ||
++      (candidate.profile_mask & ~7u) || !candidate.max_width ||
++      !candidate.max_height || !candidate.max_bitstream_bytes ||
++      candidate.max_width > RDN_UVD_H264_MAX_WIDTH ||
++      candidate.max_height > RDN_UVD_H264_MAX_HEIGHT ||
++      candidate.max_bitstream_bytes > RDN_UVD_H264_MAX_BITSTREAM_BYTES)
++    return BackendStatus::kUnsupported;
++  *actual = candidate;
++  return BackendStatus::kOk;
++}
++BackendStatus Session::Reset() {
++  if (gpu_pending_) return BackendStatus::kFailure;
++  if (opened_) {
++    opened_ = false;
++    BackendStatus status = backend_->Destroy();
++    if (status != BackendStatus::kOk) {
++      faulted_ = true;
++      return status;
++    }
++  }
++  return faulted_ ? BackendStatus::kFailure : BackendStatus::kOk;
++}
++BackendStatus Session::Decode(const Metadata& metadata, bool idr,
++                               const std::vector<uint8_t>& bytes, LinearNV12* output) {
++  if (!output) return BackendStatus::kFailure;
++  return DecodeCommon(metadata, idr, bytes, output, nullptr, 0);
++}
++BackendStatus Session::DecodeInto(const Metadata& metadata, bool idr,
++                                  const std::vector<uint8_t>& bytes,
++                                  uint8_t* destination, size_t capacity) {
++  if (!ValidDestination(metadata, destination, capacity)) return BackendStatus::kFailure;
++  return DecodeCommon(metadata, idr, bytes, nullptr, destination, capacity);
++}
++BackendStatus Session::Prepare(const Metadata& metadata, bool idr,
++                                const std::vector<uint8_t>& bytes, bool gpu) {
++  if (faulted_ || gpu_pending_ || bytes.empty()) return BackendStatus::kFailure;
++  Capabilities caps;
++  BackendStatus status = Query(&caps);
++  if (status != BackendStatus::kOk) return status;
++  if (gpu && !caps.gpu_output) return BackendStatus::kUnsupported;
++  const auto& c = metadata.config;
++  rdn_uvd_h264_layout layout;
++  uint8_t message[RDN_UVD_H264_MESSAGE_BYTES];
++  if (!(caps.profile_mask & ProfileBit(c.profile_idc)) ||
++      c.coded_width > caps.max_width || c.coded_height > caps.max_height ||
++      bytes.size() > caps.max_bitstream_bytes ||
++      rdn_uvd_h264_layout_init(&c, RDN_UVD_H264_TARGET_LINEAR, &layout) ||
++      rdn_uvd_h264_pack_decode(&c, &metadata.picture, &layout, 1, 1,
++                              static_cast<uint32_t>(bytes.size()), message, sizeof(message)))
++    return BackendStatus::kUnsupported;
++  // A changed firmware DPB cannot retain references from the previous session.
++  const bool changed = !opened_ || gpu_created_ != gpu ||
++      memcmp(&config_, &c, sizeof(c)) != 0;
++  if (changed) {
++    if (!idr || metadata.picture.reference_count) return BackendStatus::kUnsupported;
++    status = Reset();
++    if (status != BackendStatus::kOk) return status;
++    status = gpu ? backend_->CreateGpu(c) : backend_->Create(c);
++    if (status != BackendStatus::kOk) {
++      // Create owns cleanup for partial allocation/submission; uncertain failure is terminal.
++      faulted_ = status != BackendStatus::kUnsupported;
++      return status;
++    }
++    opened_ = true;
++    gpu_created_ = gpu;
++    config_ = c;
++  }
++  return BackendStatus::kOk;
++}
++BackendStatus Session::DecodeGpu(const Metadata& metadata, bool idr,
++                                  const std::vector<uint8_t>& bytes,
++                                  GpuOutput* output) {
++  if (!output) return BackendStatus::kFailure;
++  auto status = Prepare(metadata, idr, bytes, true);
++  if (status != BackendStatus::kOk) return status;
++  GpuOutput candidate;
++  status = backend_->DecodeGpu(metadata, bytes, &candidate);
++  if (status != BackendStatus::kOk) {
++    faulted_ = true;
++    return status;
++  }
++  uint32_t token = 0;
++  for (uint32_t word : candidate.source_token) token |= word;
++  if (!candidate.video_connection || !token ||
++      candidate.width != config_.coded_width ||
++      candidate.height != config_.coded_height) {
++    backend_->RetireGpu(candidate, false);
++    faulted_ = true;
++    return BackendStatus::kFailure;
++  }
++  gpu_output_ = candidate;
++  gpu_pending_ = true;
++  *output = candidate;
++  return BackendStatus::kOk;
++}
++BackendStatus Session::RetireGpu(const GpuOutput& output, bool completed) {
++  if (!gpu_pending_ || memcmp(&output, &gpu_output_, sizeof(output)))
++    return BackendStatus::kFailure;
++  gpu_pending_ = false;
++  auto status = backend_->RetireGpu(output, completed);
++  if (!completed || status != BackendStatus::kOk) faulted_ = true;
++  gpu_output_ = {};
++  return status;
++}
++BackendStatus Session::DecodeCommon(const Metadata& metadata, bool idr,
++                                    const std::vector<uint8_t>& bytes,
++                                    LinearNV12* output, uint8_t* destination,
++                                    size_t capacity) {
++  auto status = Prepare(metadata, idr, bytes, false);
++  if (status != BackendStatus::kOk) return status;
++  const auto& c = metadata.config;
++  if (destination) {
++    status = backend_->DecodeInto(metadata, bytes, destination, capacity);
++    if (status != BackendStatus::kOk) faulted_ = true;
++    return status;
++  }
++  LinearNV12 candidate;
++  status = backend_->Decode(metadata, bytes, &candidate);
++  size_t packed;
++  if (status != BackendStatus::kOk ||
++      !ValidateNV12(candidate, c.coded_width, c.coded_height, &packed)) {
++    faulted_ = true;
++    return status == BackendStatus::kOk ? BackendStatus::kFailure : status;
++  }
++  *output = std::move(candidate);
++  return BackendStatus::kOk;
++}
++}  // namespace aurora_uvd
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_session.h
+@@ -0,0 +1,59 @@
++#ifndef AURORA_UVD_SESSION_H_
++#define AURORA_UVD_SESSION_H_
++#include <memory>
++#include "radeon_uvd_backend.h"
++
++namespace aurora_uvd {
++uint32_t ProfileBit(uint32_t profile);
++// Chromium describes an unencrypted NAL with a clear-only subsample.
++template <class Entry>
++bool ClearSubsamples(const std::vector<Entry>& entries, size_t bytes) {
++  if (entries.empty()) return true;
++  size_t remaining = bytes;
++  for (const auto& entry : entries) {
++    if (entry.cypher_bytes || entry.clear_bytes > remaining) return false;
++    remaining -= entry.clear_bytes;
++  }
++  return remaining == 0;
++}
++bool AppendSlice(const uint8_t* data, size_t bytes, size_t limit,
++                 std::vector<uint8_t>* annex_b);
++bool ValidateNV12(const LinearNV12& source, uint32_t width, uint32_t height,
++                  size_t* packed_bytes);
++// Destination must not alias source.
++bool CopyNV12(const LinearNV12& source, uint32_t width, uint32_t height,
++              uint8_t* destination, size_t capacity);
++
++class Session {
++ public:
++  explicit Session(std::unique_ptr<Backend> backend);
++  ~Session();
++  BackendStatus Query(Capabilities* actual);
++  BackendStatus Decode(const Metadata& metadata, bool idr,
++                       const std::vector<uint8_t>& annex_b, LinearNV12* output);
++  BackendStatus DecodeInto(const Metadata& metadata, bool idr,
++                           const std::vector<uint8_t>& annex_b,
++                           uint8_t* destination, size_t capacity);
++  BackendStatus DecodeGpu(const Metadata&, bool idr,
++                           const std::vector<uint8_t>&, GpuOutput*);
++  BackendStatus RetireGpu(const GpuOutput&, bool completed);
++  BackendStatus Reset();
++  bool faulted() const { return faulted_; }
++
++ private:
++  BackendStatus Prepare(const Metadata&, bool idr,
++                         const std::vector<uint8_t>&, bool gpu);
++  BackendStatus DecodeCommon(const Metadata& metadata, bool idr,
++                             const std::vector<uint8_t>& annex_b,
++                             LinearNV12* output, uint8_t* destination,
++                             size_t capacity);
++  std::unique_ptr<Backend> backend_;
++  rdn_uvd_h264_config config_ = {};
++  bool opened_ = false;
++  bool faulted_ = false;
++  bool gpu_created_ = false;
++  bool gpu_pending_ = false;
++  GpuOutput gpu_output_;
++};
++}  // namespace aurora_uvd
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/radeon_uvd_wire_validation.h
+@@ -0,0 +1,53 @@
++#ifndef AURORA_UVD_WIRE_VALIDATION_H_
++#define AURORA_UVD_WIRE_VALIDATION_H_
++#include <stdint.h>
++#include <stddef.h>
++#include "rdn_video.h"
++namespace aurora_uvd {
++template<size_t N> inline bool ZeroWords(const uint32_t (&v)[N]) {
++  for (auto word : v) if (word) return false;
++  return true;
++}
++inline bool SameToken(rdn_video_token a, rdn_video_token b) {
++  return (a.high || a.low) && a.high == b.high && a.low == b.low;
++}
++template<class T> inline bool ValidHeader(const T& v, size_t received) {
++  return received == sizeof(T) && v.version == RDN_VIDEO_API_VERSION &&
++         v.bytes == sizeof(T) && ZeroWords(v.reserved);
++}
++inline bool ValidPlanes(uint32_t w, uint32_t h, uint32_t format,
++                        uint32_t ys, uint32_t us, uint32_t yo, uint32_t uo,
++                        uint32_t bytes) {
++  if (!w || !h || (w & 15) || (h & 15) || w > 1920 || h > 1088 ||
++      format != RDN_VIDEO_FORMAT_NV12 || ys < w || us < w ||
++      ys > 8192 || us > 8192 || !bytes || bytes > 4u * 1024 * 1024)
++    return false;
++  const uint64_t ye = uint64_t(yo) + uint64_t(ys) * (h - 1) + w;
++  const uint64_t ue = uint64_t(uo) + uint64_t(us) * (h / 2 - 1) + w;
++  return ye <= bytes && ue <= bytes && (ye <= uo || ue <= yo);
++}
++inline bool ValidSession(const rdn_video_session& v, size_t received,
++                         const rdn_uvd_h264_config& config) {
++  return ValidHeader(v, received) && (v.session.high || v.session.low) &&
++      v.coded_width == config.coded_width && v.coded_height == config.coded_height &&
++      v.upload_bytes && v.upload_bytes <= RDN_VIDEO_MAX_UPLOAD_BYTES &&
++      v.output_slots == RDN_VIDEO_OUTPUT_SLOTS &&
++      v.upload_memory_type == RDN_VIDEO_MEMORY_UPLOAD &&
++      v.output0_memory_type == RDN_VIDEO_MEMORY_OUTPUT0 &&
++      v.output1_memory_type == RDN_VIDEO_MEMORY_OUTPUT1 &&
++      ValidPlanes(v.coded_width, v.coded_height, v.format, v.y_stride,
++                  v.uv_stride, v.y_offset, v.uv_offset, v.output_bytes);
++}
++inline bool ValidOutput(const rdn_video_output& v, size_t received,
++                        const rdn_video_session& s, uint32_t request,
++                        uint32_t sequence) {
++  return ValidHeader(v, received) && SameToken(v.session, s.session) &&
++      v.request_sequence == request && v.output_sequence == sequence &&
++      v.slot < RDN_VIDEO_OUTPUT_SLOTS && !v.flags &&
++      v.coded_width == s.coded_width && v.coded_height == s.coded_height &&
++      v.format == s.format && v.y_stride == s.y_stride &&
++      v.uv_stride == s.uv_stride && v.y_offset == s.y_offset &&
++      v.uv_offset == s.uv_offset && v.output_bytes == s.output_bytes;
++}
++}
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/rdn_uvd_h264.c
+@@ -0,0 +1,392 @@
++/*
++ * Message layout and legacy DPB sizing: Mesa 26.2.4 radeon_uvd.{c,h}.
++ * Copyright 2011 Advanced Micro Devices, Inc.
++ * SPDX-License-Identifier: MIT
++ */
++#include "rdn_uvd_h264.h"
++#include <string.h>
++
++/* Firmware offsets are explicit: compiler padding and CPU endian are irrelevant. */
++enum {
++	MSG_CODEC = 224,
++	MSG_EXTENSION = 3296,
++	H264_SCALING4 = 36,
++	H264_SCALING8 = 132,
++	H264_FRAME_NUM = 260,
++	H264_FRAME_NUM_LIST = 264,
++	H264_CURR_POC = 328,
++	H264_REF_POC = 336,
++	H264_DECODED_PIC = 464
++};
++
++static void put_le32(uint8_t *out, uint32_t value)
++{
++	out[0] = (uint8_t)value;
++	out[1] = (uint8_t)(value >> 8);
++	out[2] = (uint8_t)(value >> 16);
++	out[3] = (uint8_t)(value >> 24);
++}
++
++static uint64_t align_up(uint64_t value, uint32_t alignment)
++{
++	return (value + alignment - 1) & ~((uint64_t)alignment - 1);
++}
++
++static int zero_words(const uint32_t *p, unsigned count)
++{
++	unsigned i;
++	for (i = 0; i < count; i++)
++		if (p[i])
++			return 0;
++	return 1;
++}
++
++static int ranges_overlap(const void *a, size_t an, const void *b, size_t bn)
++{
++	uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
++	if (x > UINTPTR_MAX - an || y > UINTPTR_MAX - bn)
++		return 1;
++	return x < y + bn && y < x + an;
++}
++
++static int valid_config(const struct rdn_uvd_h264_config *c)
++{
++	uint32_t fs, dpb_mbs;
++	uint64_t width_mbs, height_mbs, mbs;
++	if (!c || c->version != RDN_UVD_H264_VERSION ||
++	    (c->profile_idc != 66 && c->profile_idc != 77 && c->profile_idc != 100) ||
++	    !c->coded_width || c->coded_width > RDN_UVD_H264_MAX_WIDTH ||
++	    !c->coded_height || c->coded_height > RDN_UVD_H264_MAX_HEIGHT ||
++	    (c->coded_width & 15) || (c->coded_height & 15) ||
++	    c->max_num_ref_frames > RDN_UVD_H264_MAX_REFS ||
++	    c->chroma_format_idc != 1 || c->bit_depth_luma_minus8 ||
++	    c->bit_depth_chroma_minus8 || c->frame_mbs_only_flag != 1 ||
++	    c->mb_adaptive_frame_field_flag || !zero_words(c->reserved, 3))
++		return 0;
++	/* H.264 table A-1: MaxFS and MaxDpbMbs. Frame rate/bitrate need stream timing. */
++	switch (c->level_idc) {
++	case 10: fs = 99; dpb_mbs = 396; break;
++	case 11: fs = 396; dpb_mbs = 900; break;
++	case 12: case 13: case 20: fs = 396; dpb_mbs = 2376; break;
++	case 21: fs = 792; dpb_mbs = 4752; break;
++	case 22: case 30: fs = 1620; dpb_mbs = 8100; break;
++	case 31: fs = 3600; dpb_mbs = 18000; break;
++	case 32: fs = 5120; dpb_mbs = 20480; break;
++	case 40: case 41: fs = 8192; dpb_mbs = 32768; break;
++	case 42: fs = 8704; dpb_mbs = 34816; break;
++	case 50: fs = 22080; dpb_mbs = 110400; break;
++	case 51: fs = 36864; dpb_mbs = 184320; break;
++	default: return 0;
++	}
++	width_mbs = c->coded_width / 16;
++	height_mbs = c->coded_height / 16;
++	mbs = width_mbs * height_mbs;
++	return mbs <= fs && width_mbs * width_mbs <= 8u * fs &&
++	       height_mbs * height_mbs <= 8u * fs &&
++	       mbs * c->max_num_ref_frames <= dpb_mbs;
++}
++
++int rdn_uvd_h264_layout_init(const struct rdn_uvd_h264_config *c,
++	uint32_t field_mode, struct rdn_uvd_h264_layout *output)
++{
++	struct rdn_uvd_h264_layout l;
++	uint64_t image, mbs, dpb, pitch, rows, target, packed;
++	if (!output || !valid_config(c) || field_mode > RDN_UVD_H264_TARGET_FIELDS ||
++	    ranges_overlap(output, sizeof(*output), c, sizeof(*c)))
++		return -1;
++	memset(&l, 0, sizeof(l));
++	/* Legacy UVD always reserves 17 reference images, regardless of SPS count. */
++	image = align_up((uint64_t)c->coded_width * c->coded_height * 3 / 2, 1024);
++	mbs = (c->coded_width / 16) * align_up(c->coded_height / 16, 2);
++	dpb = image * 17 + mbs * 17 * 192 + mbs * 32;
++	pitch = align_up(c->coded_width, 256);
++	rows = field_mode ? 2 * align_up(c->coded_height / 2, 16) : c->coded_height;
++	target = pitch * rows * 3 / 2;
++	packed = (uint64_t)c->coded_width * c->coded_height * 3 / 2;
++	if (align_up(dpb, 4096) > UINT32_MAX ||
++	    align_up(target, 4096) > UINT32_MAX || packed > UINT32_MAX)
++		return -1;
++	l.target_field_mode = field_mode;
++	l.db_pitch = c->coded_width;
++	l.dpb_bytes = (uint32_t)dpb;
++	l.dpb_allocation_bytes = (uint32_t)align_up(dpb, 4096);
++	l.target_pitch = (uint32_t)pitch;
++	l.target_rows = (uint32_t)rows;
++	l.chroma_top_offset = (uint32_t)(pitch * rows);
++	l.luma_bottom_offset = field_mode ? (uint32_t)(pitch * rows / 2) : 0;
++	l.chroma_bottom_offset = l.chroma_top_offset +
++		(field_mode ? (uint32_t)(pitch * rows / 4) : 0);
++	l.target_bytes = (uint32_t)target;
++	l.target_allocation_bytes = (uint32_t)align_up(target, 4096);
++	l.packed_nv12_bytes = (uint32_t)packed;
++	l.message_feedback_bytes = 4096 + 2048;
++	*output = l;
++	return 0;
++}
++
++int rdn_uvd_h264_bitstream_size(uint32_t bytes, uint32_t *padded)
++{
++	if (!padded || !bytes || bytes > RDN_UVD_H264_MAX_BITSTREAM_BYTES)
++		return -1;
++	*padded = (uint32_t)align_up(bytes, 128);
++	return 0;
++}
++
++static int valid_layout(const struct rdn_uvd_h264_config *c,
++	const struct rdn_uvd_h264_layout *l)
++{
++	struct rdn_uvd_h264_layout expected;
++	return l && !rdn_uvd_h264_layout_init(c, l->target_field_mode, &expected) &&
++	       !memcmp(l, &expected, sizeof(expected));
++}
++
++static int valid_picture(const struct rdn_uvd_h264_config *c,
++	const struct rdn_uvd_h264_picture *p)
++{
++	uint32_t max_frame_num;
++	unsigned i, j;
++	if (!p || p->version != RDN_UVD_H264_VERSION ||
++	    (p->sps_info_flags & ~13u) || !(p->sps_info_flags & 4) ||
++	    (p->pps_info_flags & ~511u) || ((p->pps_info_flags >> 4) & 3) == 3 ||
++	    (c->profile_idc != 100 && (p->pps_info_flags & 1)) ||
++	    (c->profile_idc == 66 && (p->pps_info_flags & 256)) ||
++	    p->log2_max_frame_num_minus4 > 12 || p->pic_order_cnt_type > 2 ||
++	    p->log2_max_pic_order_cnt_lsb_minus4 > 12 ||
++	    p->pic_init_qp_minus26 < -26 || p->pic_init_qp_minus26 > 25 ||
++	    p->pic_init_qs_minus26 < -26 || p->pic_init_qs_minus26 > 25 ||
++	    p->chroma_qp_index_offset < -12 || p->chroma_qp_index_offset > 12 ||
++	    p->second_chroma_qp_index_offset < -12 || p->second_chroma_qp_index_offset > 12 ||
++	    p->num_slice_groups_minus1 || p->slice_group_map_type ||
++	    p->slice_group_change_rate_minus1 || p->num_ref_idx_l0_active_minus1 > 15 ||
++	    p->num_ref_idx_l1_active_minus1 > 15 || p->field_pic_flag ||
++	    p->bottom_field_flag || p->reference_count > c->max_num_ref_frames ||
++	    !zero_words(p->reserved, 4))
++		return 0;
++	max_frame_num = 1u << (p->log2_max_frame_num_minus4 + 4);
++	if (p->frame_num >= max_frame_num)
++		return 0;
++	for (i = 0; i < RDN_UVD_H264_MAX_REFS; i++) {
++		if (p->frame_num_list[i] >= max_frame_num)
++			return 0;
++		if (i >= p->reference_count &&
++		    (p->frame_num_list[i] || p->field_order_cnt_list[i][0] ||
++		     p->field_order_cnt_list[i][1]))
++			return 0;
++	}
++	for (i = 0; i < 6; i++)
++		for (j = 0; j < 16; j++)
++			if (!p->scaling_list_4x4[i][j])
++				return 0;
++	for (i = 0; i < 2; i++)
++		for (j = 0; j < 64; j++)
++			if (!p->scaling_list_8x8[i][j])
++				return 0;
++	return 1;
++}
++
++static int valid_output(uint32_t handle, void *out, size_t capacity)
++{
++	return handle && out && capacity >= RDN_UVD_H264_MESSAGE_BYTES &&
++	       (uintptr_t)out <= UINTPTR_MAX - RDN_UVD_H264_MESSAGE_BYTES;
++}
++
++static void message_init(uint8_t *out, uint32_t type, uint32_t handle)
++{
++	memset(out, 0, RDN_UVD_H264_MESSAGE_BYTES);
++	put_le32(out, RDN_UVD_H264_MESSAGE_SIZE);
++	put_le32(out + 4, type);
++	put_le32(out + 8, handle);
++}
++
++int rdn_uvd_h264_pack_create(const struct rdn_uvd_h264_config *c,
++	const struct rdn_uvd_h264_layout *l, uint32_t handle, void *output, size_t capacity)
++{
++	uint8_t *out = (uint8_t *)output;
++	if (!valid_output(handle, out, capacity) || !valid_layout(c, l) ||
++	    ranges_overlap(out, RDN_UVD_H264_MESSAGE_BYTES, c, sizeof(*c)) ||
++	    ranges_overlap(out, RDN_UVD_H264_MESSAGE_BYTES, l, sizeof(*l)))
++		return -1;
++	message_init(out, 0, handle);
++	put_le32(out + 28, c->coded_width);
++	put_le32(out + 32, c->coded_height);
++	put_le32(out + 40, l->dpb_bytes);
++	return 0;
++}
++
++int rdn_uvd_h264_pack_decode(const struct rdn_uvd_h264_config *c,
++	const struct rdn_uvd_h264_picture *p, const struct rdn_uvd_h264_layout *l,
++	uint32_t handle, uint32_t feedback, uint32_t bitstream_bytes,
++	void *output, size_t capacity)
++{
++	uint8_t *out = (uint8_t *)output, *h;
++	uint32_t padded;
++	unsigned i;
++	if (!valid_output(handle, out, capacity) || !feedback || !valid_layout(c, l) ||
++	    !valid_picture(c, p) || rdn_uvd_h264_bitstream_size(bitstream_bytes, &padded) ||
++	    ranges_overlap(out, RDN_UVD_H264_MESSAGE_BYTES, c, sizeof(*c)) ||
++	    ranges_overlap(out, RDN_UVD_H264_MESSAGE_BYTES, p, sizeof(*p)) ||
++	    ranges_overlap(out, RDN_UVD_H264_MESSAGE_BYTES, l, sizeof(*l)))
++		return -1;
++	message_init(out, 1, handle);
++	put_le32(out + 12, feedback);
++	put_le32(out + 20, 1);
++	put_le32(out + 24, c->coded_width);
++	put_le32(out + 28, c->coded_height);
++	put_le32(out + 36, l->dpb_bytes);
++	put_le32(out + 52, l->db_pitch);
++	put_le32(out + 88, padded);
++	put_le32(out + 112, l->target_pitch);
++	put_le32(out + 124, l->target_field_mode);
++	put_le32(out + 128, l->luma_top_offset);
++	put_le32(out + 132, l->luma_bottom_offset);
++	put_le32(out + 136, l->chroma_top_offset);
++	put_le32(out + 140, l->chroma_bottom_offset);
++	h = out + MSG_CODEC;
++	put_le32(h, c->profile_idc == 66 ? 0 : c->profile_idc == 77 ? 1 : 2);
++	put_le32(h + 4, c->level_idc);
++	put_le32(h + 8, p->sps_info_flags);
++	put_le32(h + 12, p->pps_info_flags);
++	h[16] = 1;
++	h[19] = (uint8_t)p->log2_max_frame_num_minus4;
++	h[20] = (uint8_t)p->pic_order_cnt_type;
++	h[21] = (uint8_t)p->log2_max_pic_order_cnt_lsb_minus4;
++	h[22] = (uint8_t)c->max_num_ref_frames;
++	h[24] = (uint8_t)p->pic_init_qp_minus26;
++	h[25] = (uint8_t)p->pic_init_qs_minus26;
++	h[26] = (uint8_t)p->chroma_qp_index_offset;
++	h[27] = (uint8_t)p->second_chroma_qp_index_offset;
++	h[30] = (uint8_t)p->num_ref_idx_l0_active_minus1;
++	h[31] = (uint8_t)p->num_ref_idx_l1_active_minus1;
++	memcpy(h + H264_SCALING4, p->scaling_list_4x4, sizeof(p->scaling_list_4x4));
++	memcpy(h + H264_SCALING8, p->scaling_list_8x8, sizeof(p->scaling_list_8x8));
++	put_le32(h + H264_FRAME_NUM, p->frame_num);
++	put_le32(h + H264_DECODED_PIC, p->frame_num);
++	for (i = 0; i < 16; i++) {
++		put_le32(h + H264_FRAME_NUM_LIST + i * 4, p->frame_num_list[i]);
++		put_le32(h + H264_REF_POC + i * 8, (uint32_t)p->field_order_cnt_list[i][0]);
++		put_le32(h + H264_REF_POC + i * 8 + 4, (uint32_t)p->field_order_cnt_list[i][1]);
++	}
++	put_le32(h + H264_CURR_POC, (uint32_t)p->field_order_cnt[0]);
++	put_le32(h + H264_CURR_POC + 4, (uint32_t)p->field_order_cnt[1]);
++	out[MSG_EXTENSION] = 1;
++	return 0;
++}
++
++int rdn_uvd_h264_pack_destroy(uint32_t handle, void *output, size_t capacity)
++{
++	if (!valid_output(handle, output, capacity))
++		return -1;
++	message_init((uint8_t *)output, 2, handle);
++	return 0;
++}
++
++/* Legacy UVD packets and placement checks: Linux v6.12 radeon_uvd.c. */
++static int valid_gpu_range(const struct rdn_uvd_h264_gpu_range *r, uint32_t minimum)
++{
++	const uint64_t limit = UINT64_C(1) << 40;
++	return !r->reserved && r->bytes >= minimum && r->bytes &&
++	       !(r->address & 3) && r->address < limit &&
++	       r->bytes <= limit - r->address &&
++	       (r->address >> 28) == ((r->address + r->bytes - 1) >> 28);
++}
++
++static void ib_reg(uint32_t *words, unsigned *count, uint32_t reg, uint32_t value)
++{
++	words[(*count)++] = reg >> 2;
++	words[(*count)++] = value;
++}
++
++static void ib_command(uint32_t *words, unsigned *count, uint32_t command,
++	uint64_t address)
++{
++	ib_reg(words, count, 0xef10, (uint32_t)address);
++	ib_reg(words, count, 0xef14, (uint32_t)(address >> 32));
++	ib_reg(words, count, 0xef0c, command << 1);
++}
++
++int rdn_uvd_h264_build_ib(const struct rdn_uvd_h264_config *c,
++	const struct rdn_uvd_h264_layout *l, uint32_t type, uint32_t order,
++	uint32_t bitstream_bytes, const struct rdn_uvd_h264_ib_buffers *b,
++	void *output, size_t capacity, uint32_t *word_count)
++{
++	const struct rdn_uvd_h264_gpu_range *ranges[8];
++	uint32_t minimum[8] = {4, 4, 64, RDN_UVD_H264_MESSAGE_BYTES, 0, 0, 0, 0};
++	uint32_t words[32], padded;
++	unsigned i, j, count = 0, used = 4, bytes = 64;
++	uint8_t *out = (uint8_t *)output;
++	if (!b || !out || !word_count || type > RDN_UVD_H264_MSG_DESTROY ||
++	    order > RDN_UVD_H264_IB_BE)
++		return -1;
++	if (type == RDN_UVD_H264_MSG_DECODE) {
++		if (!valid_layout(c, l) || rdn_uvd_h264_bitstream_size(bitstream_bytes, &padded))
++			return -1;
++		used = 8;
++		bytes = minimum[2] = 128;
++		minimum[4] = l->dpb_bytes;
++		minimum[5] = padded;
++		minimum[6] = l->target_bytes;
++		minimum[7] = RDN_UVD_H264_FEEDBACK_BYTES;
++	} else if (bitstream_bytes) {
++		return -1;
++	}
++	if (capacity < bytes || (uintptr_t)out > UINTPTR_MAX - bytes ||
++	    (uintptr_t)word_count > UINTPTR_MAX - sizeof(*word_count) ||
++	    ranges_overlap(out, bytes, b, sizeof(*b)) ||
++	    ranges_overlap(out, bytes, word_count, sizeof(*word_count)) ||
++	    ranges_overlap(word_count, sizeof(*word_count), b, sizeof(*b)) ||
++	    (c && (ranges_overlap(out, bytes, c, sizeof(*c)) ||
++	           ranges_overlap(word_count, sizeof(*word_count), c, sizeof(*c)))) ||
++	    (l && (ranges_overlap(out, bytes, l, sizeof(*l)) ||
++	           ranges_overlap(word_count, sizeof(*word_count), l, sizeof(*l)))))
++		return -1;
++	ranges[0] = &b->vcpu;
++	ranges[1] = &b->ring;
++	ranges[2] = &b->ib;
++	ranges[3] = &b->message;
++	ranges[4] = &b->dpb;
++	ranges[5] = &b->bitstream;
++	ranges[6] = &b->target;
++	ranges[7] = &b->feedback;
++	for (i = 0; i < 8; i++) {
++		if (i >= used) {
++			if (ranges[i]->address || ranges[i]->bytes || ranges[i]->reserved)
++				return -1;
++		} else if (!valid_gpu_range(ranges[i], minimum[i])) {
++			return -1;
++		}
++	}
++	if ((b->ib.address & 63) || (b->message.address & 63) ||
++	    (b->ib.address >> 32) != (b->ring.address >> 32) ||
++	    (b->message.address >> 28) != (b->vcpu.address >> 28) ||
++	    (used == 8 && (b->feedback.address >> 28) != (b->vcpu.address >> 28)))
++		return -1;
++	for (i = 0; i < used; i++) {
++		for (j = i + 1; j < used; j++) {
++			if (ranges[i]->address < ranges[j]->address + ranges[j]->bytes &&
++			    ranges[j]->address < ranges[i]->address + ranges[i]->bytes)
++				return -1;
++		}
++	}
++	ib_command(words, &count, 0, b->message.address);
++	if (type == RDN_UVD_H264_MSG_DECODE) {
++		ib_command(words, &count, 1, b->dpb.address);
++		ib_command(words, &count, 0x100, b->bitstream.address);
++		ib_command(words, &count, 2, b->target.address);
++		ib_command(words, &count, 3, b->feedback.address);
++		ib_reg(words, &count, 0xef18, 1);
++	}
++	while (count & 15)
++		ib_reg(words, &count, 0xeffc, 0);
++	for (i = 0; i < count; i++) {
++		if (order == RDN_UVD_H264_IB_LE) {
++			put_le32(out + 4 * i, words[i]);
++		} else {
++			out[4 * i] = (uint8_t)(words[i] >> 24);
++			out[4 * i + 1] = (uint8_t)(words[i] >> 16);
++			out[4 * i + 2] = (uint8_t)(words[i] >> 8);
++			out[4 * i + 3] = (uint8_t)words[i];
++		}
++	}
++	*word_count = count;
++	return 0;
++}
+--- /dev/null
++++ b/libavcodec/uvd/rdn_uvd_h264.h
+@@ -0,0 +1,151 @@
++/* Legacy UVD H.264 message packing; no hardware access.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef RDN_UVD_H264_H
++#define RDN_UVD_H264_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RDN_UVD_H264_VERSION 1u
++#define RDN_UVD_H264_MESSAGE_SIZE 3556u
++#define RDN_UVD_H264_MESSAGE_BYTES 3568u
++#define RDN_UVD_H264_MAX_WIDTH 1920u
++#define RDN_UVD_H264_MAX_HEIGHT 1088u
++#define RDN_UVD_H264_MAX_REFS 16u
++#define RDN_UVD_H264_MAX_BITSTREAM_BYTES (16u * 1024u * 1024u)
++#define RDN_UVD_H264_TARGET_LINEAR 0u
++#define RDN_UVD_H264_TARGET_FIELDS 1u
++
++/* Host-order metadata, not firmware structs or capability claims.
++ * Map Baseline/Main level_idc 11 with constraint_set3_flag to level 9 before validation.
++ */
++struct rdn_uvd_h264_config {
++	uint32_t version;
++	uint32_t profile_idc; /* 66, 77 or 100. */
++	uint32_t level_idc;   /* Normalize SPS level 1b to 9; it is unsupported. */
++	uint32_t coded_width;
++	uint32_t coded_height;
++	uint32_t max_num_ref_frames;
++	uint32_t chroma_format_idc;
++	uint32_t bit_depth_luma_minus8;
++	uint32_t bit_depth_chroma_minus8;
++	uint32_t frame_mbs_only_flag;
++	uint32_t mb_adaptive_frame_field_flag;
++	uint32_t reserved[3];
++};
++
++struct rdn_uvd_h264_picture {
++	uint32_t version;
++	uint32_t sps_info_flags; /* UVD bits: direct8x8, MBAFF, frame-only, delta-POC-zero. */
++	uint32_t pps_info_flags; /* UVD bits 0..8; weighted_bipred_idc occupies 4..5. */
++	uint32_t log2_max_frame_num_minus4;
++	uint32_t pic_order_cnt_type;
++	uint32_t log2_max_pic_order_cnt_lsb_minus4;
++	int32_t pic_init_qp_minus26;
++	int32_t pic_init_qs_minus26;
++	int32_t chroma_qp_index_offset;
++	int32_t second_chroma_qp_index_offset;
++	uint32_t num_slice_groups_minus1;
++	uint32_t slice_group_map_type;
++	uint32_t slice_group_change_rate_minus1;
++	uint32_t num_ref_idx_l0_active_minus1;
++	uint32_t num_ref_idx_l1_active_minus1;
++	uint32_t field_pic_flag;
++	uint32_t bottom_field_flag;
++	uint32_t frame_num;
++	uint32_t reference_count;
++	uint32_t frame_num_list[16];
++	int32_t field_order_cnt[2];
++	int32_t field_order_cnt_list[16][2];
++	/* Resolved, nonzero scaling weights in raster order, not H.264 scan order. */
++	uint8_t scaling_list_4x4[6][16];
++	uint8_t scaling_list_8x8[2][64];
++	uint32_t reserved[4];
++};
++
++/* Kernel-owned layout, derived by layout_init; never accept a client layout. */
++struct rdn_uvd_h264_layout {
++	uint32_t target_field_mode;
++	uint32_t db_pitch;
++	uint32_t dpb_bytes;
++	uint32_t dpb_allocation_bytes;
++	uint32_t target_pitch;
++	uint32_t target_rows;
++	uint32_t luma_top_offset;
++	uint32_t luma_bottom_offset;
++	uint32_t chroma_top_offset;
++	uint32_t chroma_bottom_offset;
++	uint32_t target_bytes;
++	uint32_t target_allocation_bytes;
++	uint32_t packed_nv12_bytes;
++	uint32_t message_feedback_bytes;
++};
++
++#define RDN_UVD_H264_MSG_CREATE 0u
++#define RDN_UVD_H264_MSG_DECODE 1u
++#define RDN_UVD_H264_MSG_DESTROY 2u
++#define RDN_UVD_H264_IB_LE 0u
++#define RDN_UVD_H264_IB_BE 1u
++#define RDN_UVD_H264_IB_MAX_BYTES 128u
++#define RDN_UVD_H264_FEEDBACK_BYTES 2048u
++
++/* Dedicated kernel-owned usable spans; not a user-client ABI. */
++struct rdn_uvd_h264_gpu_range {
++	uint64_t address;
++	uint32_t bytes;
++	uint32_t reserved;
++};
++
++struct rdn_uvd_h264_ib_buffers {
++	struct rdn_uvd_h264_gpu_range vcpu;
++	struct rdn_uvd_h264_gpu_range ring;
++	struct rdn_uvd_h264_gpu_range ib;
++	struct rdn_uvd_h264_gpu_range message;
++	struct rdn_uvd_h264_gpu_range dpb;
++	struct rdn_uvd_h264_gpu_range bitstream;
++	struct rdn_uvd_h264_gpu_range target;
++	struct rdn_uvd_h264_gpu_range feedback;
++};
++
++/* Coded dimensions must be multiples of 16. Field storage also accepts progressive input. */
++int rdn_uvd_h264_layout_init(const struct rdn_uvd_h264_config *config,
++	uint32_t target_field_mode, struct rdn_uvd_h264_layout *layout);
++
++/* Returns the 128-byte aligned size; the caller must zero the trailing bytes. */
++int rdn_uvd_h264_bitstream_size(uint32_t bytes, uint32_t *padded_bytes);
++
++/* On failure, outputs are unchanged. Output may be unaligned, but cannot alias inputs.
++ * Handles and feedback serials are nonzero kernel-owned values. These functions
++ * do not validate bitstream syntax, allocate buffers, submit work or prove completion.
++ */
++int rdn_uvd_h264_pack_create(const struct rdn_uvd_h264_config *config,
++	const struct rdn_uvd_h264_layout *layout, uint32_t handle,
++	void *output, size_t capacity);
++int rdn_uvd_h264_pack_decode(const struct rdn_uvd_h264_config *config,
++	const struct rdn_uvd_h264_picture *picture,
++	const struct rdn_uvd_h264_layout *layout, uint32_t handle,
++	uint32_t feedback, uint32_t bitstream_bytes, void *output, size_t capacity);
++int rdn_uvd_h264_pack_destroy(uint32_t handle, void *output, size_t capacity);
++
++/* All GPU spans must be disjoint, including VCPU/ring; unused decode spans are zero.
++ * Message contents must come from the matching pack_* call. Decode also needs its
++ * validated config/layout, zero-padded bitstream and LE feedback[0] = 2048.
++ * IB byte order must match LMI's IB swap mode, independently of the LE messages.
++ * word_count receives 16 or 32; output may be unaligned and cannot alias inputs/count.
++ * On failure output/count are unchanged. No allocation, submission or fence is done.
++ */
++int rdn_uvd_h264_build_ib(const struct rdn_uvd_h264_config *config,
++	const struct rdn_uvd_h264_layout *layout, uint32_t message_type,
++	uint32_t word_order, uint32_t bitstream_bytes,
++	const struct rdn_uvd_h264_ib_buffers *buffers,
++	void *output, size_t capacity, uint32_t *word_count);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/rdn_video.h
+@@ -0,0 +1,97 @@
++/* Bounded H.264 video user-client interface. */
++#ifndef RDN_VIDEO_API_H
++#define RDN_VIDEO_API_H
++#include <stdint.h>
++#include "rdn_uvd_h264.h"
++/* Publish this numeric version on the IOService accepting the 'rdnv' client. */
++#define RDN_VIDEO_API_PROPERTY "RDNVideoAPIVersion"
++#define RDN_VIDEO_UC_TYPE 0x72646e76u /* rdnv */
++#define RDN_VIDEO_API_VERSION 1u
++#define RDN_VIDEO_MEMORY_UPLOAD 0x100u
++#define RDN_VIDEO_MEMORY_OUTPUT0 0x101u
++#define RDN_VIDEO_MEMORY_OUTPUT1 0x102u
++#define RDN_VIDEO_MAX_UPLOAD_BYTES (4u * 1024u * 1024u)
++#define RDN_VIDEO_OUTPUT_SLOTS 2u
++#define RDN_VIDEO_CREATE_VALIDATION 1u
++#define RDN_VIDEO_CREATE_GPU_OUTPUT 2u
++#define RDN_VIDEO_CAP_READY 1u
++#define RDN_VIDEO_CAP_PRODUCTION 2u
++#define RDN_VIDEO_CAP_VALIDATION 4u
++#define RDN_VIDEO_CAP_BUSY 8u
++#define RDN_VIDEO_CAP_GPU_OUTPUT 16u
++#define RDN_VIDEO_LAYOUT_FIELD_NV12 1u
++#define RDN_VIDEO_GPU_PRODUCER 1u
++#define RDN_VIDEO_GPU_IMPORTER 2u
++#define RDN_VIDEO_GPU_RETIRED 0u
++#define RDN_VIDEO_GPU_PENDING 1u
++#define RDN_VIDEO_FORMAT_NV12 1u
++#define RDN_VIDEO_PROFILE_BASELINE 1u
++#define RDN_VIDEO_PROFILE_MAIN 2u
++#define RDN_VIDEO_PROFILE_HIGH 4u
++enum { RDN_VIDEO_QUERY, RDN_VIDEO_CREATE, RDN_VIDEO_DECODE,
++       RDN_VIDEO_RELEASE, RDN_VIDEO_DESTROY, RDN_VIDEO_DECODE_GPU,
++       RDN_VIDEO_ACQUIRE_GPU, RDN_VIDEO_RETIRE_GPU, RDN_VIDEO_METHOD_COUNT };
++/* All fields use CPU byte order; no pointers, size_t or compiler bool. */
++struct rdn_video_token { uint32_t high, low; };
++struct rdn_video_query {
++ uint32_t version, bytes, flags, unavailable_reason;
++ /* Level bits 0..14: 10,11,12,13,20,21,22,30,31,32,40,41,42,50,51. */
++ uint32_t max_width, max_height, max_refs, profile_mask, level_mask;
++ uint32_t max_upload_bytes, max_sessions, max_inflight, output_slots;
++ uint32_t max_vram_bytes, max_cpu_bytes, reserved[17];
++};
++struct rdn_video_create {
++ uint32_t version, bytes;
++ struct rdn_uvd_h264_config config;
++ uint32_t flags, reserved[7];
++};
++struct rdn_video_session {
++ uint32_t version, bytes;
++ struct rdn_video_token session;
++ uint32_t coded_width, coded_height, format, y_stride, uv_stride;
++ uint32_t y_offset, uv_offset, output_bytes, upload_bytes;
++ uint32_t output_slots, upload_memory_type, output0_memory_type;
++ uint32_t output1_memory_type, reserved[15];
++};
++struct rdn_video_decode {
++ uint32_t version, bytes;
++ struct rdn_video_token session;
++ uint32_t request_sequence, bitstream_bytes, reserved[2];
++ struct rdn_uvd_h264_picture picture;
++};
++struct rdn_video_output {
++ uint32_t version, bytes;
++ struct rdn_video_token session;
++ uint32_t request_sequence, output_sequence, slot, flags;
++ uint32_t coded_width, coded_height, format, y_stride, uv_stride;
++ uint32_t y_offset, uv_offset, output_bytes, reserved[16];
++};
++struct rdn_video_release {
++ uint32_t version, bytes;
++ struct rdn_video_token session;
++ uint32_t output_sequence, slot, reserved[2];
++};
++struct rdn_video_destroy {
++ uint32_t version, bytes;
++ struct rdn_video_token session;
++ uint32_t reserved[4];
++};
++/* Tokens are opaque and valid only on the creating video connection. */
++struct rdn_video_gpu_output {
++ uint32_t version, bytes, source_token[8];
++ uint32_t request_sequence, coded_width, coded_height, layout, reserved[2];
++};
++struct rdn_video_gpu_acquire {
++ uint32_t version, bytes, source_token[8], reserved[6];
++};
++/* Offsets are relative to target; vram_offset names the allocation, not a BO. */
++struct rdn_video_gpu_source {
++ uint32_t version, bytes, source_token[8];
++ uint32_t vram_offset, target_bytes, pitch, coded_width, coded_height;
++ uint32_t y_top, y_bottom, uv_top, uv_bottom, layout, reserved[4];
++};
++/* RETIRED requires no submission or a completed GPU fence; PENDING quarantines. */
++struct rdn_video_gpu_retire {
++ uint32_t version, bytes, source_token[8], role, outcome, reserved[4];
++};
++#endif
+--- /dev/null
++++ b/libavcodec/uvd/uvd_metadata_adapter.h
+@@ -0,0 +1,192 @@
++// Scratch prototype; no device access or capability enablement.
++#ifndef AURORA_UVD_METADATA_ADAPTER_H_
++#define AURORA_UVD_METADATA_ADAPTER_H_
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include "rdn_uvd_h264.h"
++
++namespace aurora_uvd {
++enum class Result {
++  kOk, kInvalid, kUnsupportedFormat, kUnsupportedReference,
++  kUnsupportedSlice, kPackerRejected
++};
++struct Metadata {
++  rdn_uvd_h264_config config;
++  rdn_uvd_h264_picture picture;
++};
++
++static constexpr uint8_t kScan4[16] =
++    {0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
++static constexpr uint8_t kScan8[64] = {
++    0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,
++    12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,
++    35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,
++    58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63};
++
++// Inputs use Chromium's parsed/resolved fields. No input or output changes on failure.
++template<class Sps>
++Result MapConfig(const Sps& s, rdn_uvd_h264_config* output) {
++  if (!output) return Result::kInvalid;
++  if (s.pic_width_in_mbs_minus1 < 3 || s.pic_width_in_mbs_minus1 >= 120 ||
++      s.pic_height_in_map_units_minus1 < 3 ||
++      s.pic_height_in_map_units_minus1 >= 68 ||
++      !s.frame_mbs_only_flag || s.mb_adaptive_frame_field_flag ||
++      s.separate_colour_plane_flag || s.qpprime_y_zero_transform_bypass_flag)
++    return Result::kUnsupportedFormat;
++  rdn_uvd_h264_config c = {};
++  c.version = RDN_UVD_H264_VERSION;
++  c.profile_idc = s.profile_idc;
++  c.level_idc = ((s.profile_idc == 66 || s.profile_idc == 77) &&
++                s.level_idc == 11 && s.constraint_set3_flag) ? 9 : s.level_idc;
++  c.coded_width = (s.pic_width_in_mbs_minus1 + 1) * 16;
++  c.coded_height = (s.pic_height_in_map_units_minus1 + 1) * 16;
++  c.max_num_ref_frames = s.max_num_ref_frames;
++  c.chroma_format_idc = s.chroma_format_idc;
++  c.bit_depth_luma_minus8 = s.bit_depth_luma_minus8;
++  c.bit_depth_chroma_minus8 = s.bit_depth_chroma_minus8;
++  c.frame_mbs_only_flag = s.frame_mbs_only_flag;
++  c.mb_adaptive_frame_field_flag = s.mb_adaptive_frame_field_flag;
++  rdn_uvd_h264_layout layout;
++  if (rdn_uvd_h264_layout_init(&c, RDN_UVD_H264_TARGET_LINEAR, &layout))
++    return Result::kUnsupportedFormat;
++  *output = c;
++  return Result::kOk;
++}
++
++template<class Slice>
++Result ActiveCounts(const Slice& slice, uint32_t* l0, uint32_t* l1) {
++  if (slice.slice_type < 0 || slice.slice_type > 9 ||
++      slice.slice_type % 5 > 2 || slice.field_pic_flag ||
++      slice.bottom_field_flag || slice.redundant_pic_cnt)
++    return Result::kUnsupportedSlice;
++  *l0 = *l1 = 0;
++  if (slice.slice_type % 5 != 2) {
++    if (slice.num_ref_idx_l0_active_minus1 < 0 ||
++        slice.num_ref_idx_l0_active_minus1 > 15)
++      return Result::kUnsupportedSlice;
++    *l0 = slice.num_ref_idx_l0_active_minus1;
++  }
++  if (slice.slice_type % 5 == 1) {
++    if (slice.num_ref_idx_l1_active_minus1 < 0 ||
++        slice.num_ref_idx_l1_active_minus1 > 15)
++      return Result::kUnsupportedSlice;
++    *l1 = slice.num_ref_idx_l1_active_minus1;
++  }
++  return Result::kOk;
++}
++
++// UVD has one active-count pair per message; mixed pairs need separate validation.
++template<class Slice>
++bool CompatibleSlice(const Slice& first, const Slice& next) {
++  uint32_t a0, a1, b0, b1;
++  return ActiveCounts(first, &a0, &a1) == Result::kOk &&
++         ActiveCounts(next, &b0, &b1) == Result::kOk &&
++         first.pic_parameter_set_id == next.pic_parameter_set_id &&
++         first.frame_num == next.frame_num &&
++         first.slice_type % 5 == next.slice_type % 5 &&
++         a0 == b0 && a1 == b1;
++}
++
++// Chromium applies short-term removals after decoding this picture.
++template<class Picture>
++bool ShortTermMarking(const Picture& picture, uint32_t max_frame_num) {
++  if (!picture.adaptive_ref_pic_marking_mode_flag) return true;
++  for (const auto& marking : picture.ref_pic_marking) {
++    if (marking.memory_mgmnt_control_operation == 0) return true;
++    if (marking.memory_mgmnt_control_operation != 1 ||
++        marking.difference_of_pic_nums_minus1 < 0 ||
++        static_cast<uint32_t>(marking.difference_of_pic_nums_minus1) >= max_frame_num)
++      return false;
++  }
++  return false;
++}
++
++// refs is SubmitFrameMetadata's ref_pic_listp0, not a slice's reordered L0/L1.
++template<class Sps, class Pps, class Picture, class Slice>
++Result MapPicture(const Sps& s, const Pps& p, const Picture& current,
++                  const Slice& first_slice, const Picture* const* refs,
++                  size_t ref_count, Metadata* output) {
++  if (!output || (ref_count && !refs) || ref_count > 16 ||
++      p.seq_parameter_set_id != s.seq_parameter_set_id ||
++      first_slice.pic_parameter_set_id != p.pic_parameter_set_id ||
++      first_slice.frame_num != current.frame_num ||
++      current.pic_order_cnt_type != s.pic_order_cnt_type)
++    return Result::kInvalid;
++  Metadata m = {};
++  Result status = MapConfig(s, &m.config);
++  if (status != Result::kOk) return status;
++  if (current.field != 0 || current.nonexisting || current.long_term ||
++      current.long_term_reference_flag || current.mem_mgmt_5)
++    return Result::kUnsupportedReference;
++  if (ref_count > m.config.max_num_ref_frames || p.num_slice_groups_minus1 ||
++      s.log2_max_frame_num_minus4 < 0 || s.log2_max_frame_num_minus4 > 12 ||
++      p.weighted_bipred_idc < 0 || p.weighted_bipred_idc > 2)
++    return Result::kUnsupportedFormat;
++  const uint32_t max_frame_num = 1u << (s.log2_max_frame_num_minus4 + 4);
++  if (current.frame_num < 0 || static_cast<uint32_t>(current.frame_num) >= max_frame_num)
++    return Result::kInvalid;
++  if (!ShortTermMarking(current, max_frame_num))
++    return Result::kUnsupportedReference;
++  auto& q = m.picture;
++  q.version = RDN_UVD_H264_VERSION;
++  q.sps_info_flags = (s.direct_8x8_inference_flag ? 1u : 0u) |
++                    (s.frame_mbs_only_flag ? 4u : 0u) |
++                    (s.delta_pic_order_always_zero_flag ? 8u : 0u);
++  q.pps_info_flags = (p.transform_8x8_mode_flag ? 1u : 0u) |
++                    (p.redundant_pic_cnt_present_flag ? 2u : 0u) |
++                    (p.constrained_intra_pred_flag ? 4u : 0u) |
++                    (p.deblocking_filter_control_present_flag ? 8u : 0u) |
++                    (static_cast<uint32_t>(p.weighted_bipred_idc) << 4) |
++                    (p.weighted_pred_flag ? 64u : 0u) |
++                    (p.bottom_field_pic_order_in_frame_present_flag ? 128u : 0u) |
++                    (p.entropy_coding_mode_flag ? 256u : 0u);
++  q.log2_max_frame_num_minus4 = s.log2_max_frame_num_minus4;
++  q.pic_order_cnt_type = s.pic_order_cnt_type;
++  q.log2_max_pic_order_cnt_lsb_minus4 =
++      s.pic_order_cnt_type == 0 ? s.log2_max_pic_order_cnt_lsb_minus4 : 0;
++  q.pic_init_qp_minus26 = p.pic_init_qp_minus26;
++  q.pic_init_qs_minus26 = p.pic_init_qs_minus26;
++  q.chroma_qp_index_offset = p.chroma_qp_index_offset;
++  q.second_chroma_qp_index_offset = p.second_chroma_qp_index_offset;
++  status = ActiveCounts(first_slice, &q.num_ref_idx_l0_active_minus1,
++                        &q.num_ref_idx_l1_active_minus1);
++  if (status != Result::kOk) return status;
++  q.frame_num = current.frame_num;
++  q.field_order_cnt[0] = current.top_field_order_cnt;
++  q.field_order_cnt[1] = current.bottom_field_order_cnt;
++  q.reference_count = static_cast<uint32_t>(ref_count);
++  for (size_t i = 0; i < ref_count; ++i) {
++    const Picture* ref = refs[i];
++    if (!ref || !ref->ref || ref->field != 0 || ref->nonexisting || ref->long_term)
++      return Result::kUnsupportedReference;
++    if (ref->frame_num < 0 || static_cast<uint32_t>(ref->frame_num) >= max_frame_num)
++      return Result::kInvalid;
++    for (size_t j = 0; j < i; ++j)
++      if (refs[j] == ref) return Result::kInvalid;
++    // Chromium VA -> Mesa UVD uses raw frame_num, never FrameNumWrap or DPB slot.
++    q.frame_num_list[i] = ref->frame_num;
++    q.field_order_cnt_list[i][0] = ref->top_field_order_cnt;
++    q.field_order_cnt_list[i][1] = ref->bottom_field_order_cnt;
++  }
++  const auto& scaling4 = p.pic_scaling_matrix_present_flag ?
++      p.scaling_list4x4 : s.scaling_list4x4;
++  const auto& scaling8 = p.pic_scaling_matrix_present_flag ?
++      p.scaling_list8x8 : s.scaling_list8x8;
++  for (size_t i = 0; i < 6; ++i)
++    for (size_t j = 0; j < 16; ++j)
++      q.scaling_list_4x4[i][kScan4[j]] = scaling4[i][j];
++  for (size_t i = 0; i < 2; ++i)
++    for (size_t j = 0; j < 64; ++j)
++      q.scaling_list_8x8[i][kScan8[j]] = scaling8[i][j];
++  rdn_uvd_h264_layout layout;
++  uint8_t message[RDN_UVD_H264_MESSAGE_BYTES];
++  if (rdn_uvd_h264_layout_init(&m.config, RDN_UVD_H264_TARGET_LINEAR, &layout) ||
++      rdn_uvd_h264_pack_decode(&m.config, &q, &layout, 1, 1, 1,
++                               message, sizeof(message)))
++    return Result::kPackerRejected;
++  *output = m;
++  return Result::kOk;
++}
++}  // namespace aurora_uvd
++#endif

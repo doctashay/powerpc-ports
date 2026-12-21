@@ -600,6 +600,21 @@ variant opencl description "Enable OpenCL" {
     }
 }
 
+if {${os.platform} eq "darwin" && ${os.major} >= 9 && ${configure.build_arch} in {ppc ppc64}} {
+    variant uvd description "Enable H.264 decoding via the Radeon UVD IOKit user client" {
+        patchfiles-append \
+                    patch-h264-uvd.diff
+        configure.args-append \
+                    --enable-rdn-uvd
+        if {![variant_isset opencolorio]} {
+            configure.pre_args-append \
+                    --cxx="${configure.cxx}"
+            compiler.cxx_standard \
+                    2017
+        }
+    }
+}
+
 variant opencolorio description "Enable opencolorio support" {
     depends_lib-append \
                     port:opencolorio
