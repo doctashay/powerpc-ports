@@ -1,0 +1,109 @@
+name: Native macOS 10.5 and 10.6 ports
+
+on:
+  push:
+    branches: [ci/macos-10.5-10.6-builds]
+  workflow_dispatch:
+    inputs:
+      ports:
+        description: "all, or comma-separated category/port directories"
+        default: all
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-native-sweep
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the sweep tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y tcl
+          python3 -m unittest discover -s _resources/ci/native/tests -v
+          bash -n _resources/ci/native/build.sh
+      - name: Inventory every selected Portfile
+        env:
+          PORT_SELECTION: ${{ inputs.ports || 'all' }}
+        run: python3 _resources/ci/native/inventory.py --ports "$PORT_SELECTION" --output inventory
+      - name: Record coverage
+        run: |
+          echo '## Requested native build coverage' >> "$GITHUB_STEP_SUMMARY"
+          cat inventory/inventory.json >> "$GITHUB_STEP_SUMMARY"
+          echo 'Inventory is not a build result. Both native jobs must pass.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legacy-port-inventory
+          path: inventory/
+
+  configuration:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require configured native builders
+        env:
+          ENABLED: ${{ vars.PPCPORTS_NATIVE_CI_ENABLED }}
+          HOST_105: ${{ vars.PPCPORTS_105_HOST }}
+          USER_105: ${{ vars.PPCPORTS_105_USER }}
+          PREFIX_105: ${{ vars.PPCPORTS_105_PREFIX }}
+          HOST_106: ${{ vars.PPCPORTS_106_HOST }}
+          USER_106: ${{ vars.PPCPORTS_106_USER }}
+          PREFIX_106: ${{ vars.PPCPORTS_106_PREFIX }}
+          HAVE_KEY: ${{ secrets.PPCPORTS_CI_SSH_KEY != '' }}
+          HAVE_HOST_KEYS: ${{ secrets.PPCPORTS_CI_KNOWN_HOSTS != '' }}
+        run: |
+          if [[ $ENABLED != true || -z $HOST_105 || -z $USER_105 || -z $PREFIX_105 || \
+                -z $HOST_106 || -z $USER_106 || -z $PREFIX_106 || \
+                $HAVE_KEY != true || $HAVE_HOST_KEYS != true ]]; then
+            echo '::error::Native builders are not configured. See _resources/ci/native/README.md.'
+            echo 'Build validation is BLOCKED: 10.5/10.6 builders, isolated prefixes, SSH credentials, and a Linux controller runner are required.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  native:
+    needs: [inventory, configuration]
+    runs-on: [self-hosted, linux, ppcports-controller]
+    timeout-minutes: 7200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '10.5'
+            target: '105'
+          - version: '10.6'
+            target: '106'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: legacy-port-inventory
+          path: inventory
+      - name: Build all indexed ports and subports on the target
+        env:
+          BUILD_HOST: ${{ vars[format('PPCPORTS_{0}_HOST', matrix.target)] }}
+          BUILD_USER: ${{ vars[format('PPCPORTS_{0}_USER', matrix.target)] }}
+          BUILD_PREFIX: ${{ vars[format('PPCPORTS_{0}_PREFIX', matrix.target)] }}
+          BUILD_ARCHITECTURE: ${{ vars[format('PPCPORTS_{0}_ARCH', matrix.target)] || 'powerpc' }}
+          SSH_PRIVATE_KEY: ${{ secrets.PPCPORTS_CI_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PPCPORTS_CI_KNOWN_HOSTS }}
+        run: |
+          python3 _resources/ci/native/controller.py \
+            --version '${{ matrix.version }}' --architecture "$BUILD_ARCHITECTURE" \
+            --inventory inventory/port-directories.txt --output results
+      - name: Retain native logs and coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.version }}-results
+          path: results/
+          if-no-files-found: error
